@@ -109,10 +109,10 @@ function ClaudeJsonlTransport:_startLoops()
       if not ok then
         if not self.stopping and not self.fatalError then
           local errMsg = U.errorMessage(line)
-          if errMsg:find("exceeds", 1, true) then
+          if errMsg:find("exceeds", 1, true) or errMsg:find("limit", 1, true) then
             self:_triggerFatal(U.protocolError("stdout JSONL item exceeds 1 MiB"))
           else
-            self:_triggerFatal(U.protocolError(errMsg))
+            self:_triggerFatal(U.transportError("Claude CLI stdout read failed: " .. errMsg))
           end
         end
         break
