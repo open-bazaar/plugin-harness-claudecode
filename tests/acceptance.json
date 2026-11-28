@@ -5,7 +5,7 @@
   "inspect_mcp_tool": false,
   "mcp_prompt_tool": "mcp__test__get_value",
   "command_approval_action": "Bash",
-  "steer_input": "/cost",
+  "steer_input": "Please keep your reply brief.",
   "process_match": ["--session-id=", "--resume="],
   "process_env_key": "CLAUDE_CONFIG_DIR",
   "instruction_files": ["AGENTS.md", "CLAUDE.md"],
