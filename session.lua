@@ -85,7 +85,7 @@ end
 function ClaudeSession:_retireUnusable()
   self.broken = true
   self:_stopWatcher()
-  self:_emitSessionExpired()
+  self:_emitSessionExpired({ reason = "process_exited", preserveThread = true })
   if not self.closeFinished and self._closingTok == nil then
     local tok = {}
     self._closingTok = tok
@@ -190,7 +190,7 @@ function ClaudeSession:_handleUnexpectedExit(err)
       reconcile = true,
     })
   end
-  self:_emitSessionExpired()
+  self:_emitSessionExpired({ reason = "process_exited", preserveThread = true })
 end
 
 function ClaudeSession:_validateSessionId(env)

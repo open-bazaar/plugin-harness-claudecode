@@ -1,0 +1,16 @@
+{
+  "skip_scenarios": ["mcp-session", "mcp-always"],
+  "full_access_scenarios": ["full-access", "background"],
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "inspect_mcp_tool": false,
+  "mcp_prompt_tool": "mcp__test__get_value",
+  "command_approval_action": "Bash",
+  "steer_input": "/cost",
+  "process_match": ["--session-id=", "--resume="],
+  "process_env_key": "CLAUDE_CONFIG_DIR",
+  "instruction_files": ["AGENTS.md", "CLAUDE.md"],
+  "refresh_file": "CLAUDE.md",
+  "refresh_wait_seconds": 3,
+  "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
+  "prepare_script": "tests/prepare-e2e.sh"
+}
