@@ -824,6 +824,12 @@ function ClaudeSession:startTurn(input)
       reconcile = true,
     })
     self:_retireUnusable()
+  else
+    self:_emitEvent({
+      type = "turn_started",
+      sessionId = self.sessionId,
+      turnId = turnId,
+    })
   end
 
   if not turn.settled then
