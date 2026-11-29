@@ -213,6 +213,18 @@ local function openSession(_ctx, config, input, emit)
   local providerThreadId = resumeId or U.randomUUID()
   local sessionId = U.nonEmptyString(inp.sessionId) or providerThreadId
 
+  local prevRec = reconcilingSessions[sessionId]
+  if prevRec then
+    prevRec.closed = true
+    reconcilingSessions[sessionId] = nil
+    local recSess = prevRec.sess
+    prevRec.sess = nil
+    if recSess then
+      pcall(function()
+        recSess:close()
+      end)
+    end
+  end
   local existing = sessions[sessionId]
   if existing then
     sessions[sessionId] = nil
@@ -247,9 +259,18 @@ local function openSession(_ctx, config, input, emit)
 
   local openOk, sessOrErr, versionInfo = pcall(spawnInitializedSession, spec, providerThreadId, resumeId ~= nil, startupMs)
   if not openOk then
+    if sessionSpecs[sessionId] == spec then
+      sessionSpecs[sessionId] = nil
+    end
     error(U.errorMessage(sessOrErr), 0)
   end
   local sess = sessOrErr
+  if sessionSpecs[sessionId] ~= spec then
+    pcall(function()
+      sess:close()
+    end)
+    error("Claude Code session was closed during open", 0)
+  end
 
   sessions[sessionId] = sess
   sess:startInstructionWatcher()
@@ -278,6 +299,15 @@ end
 -- 0.3 parity (contrib-claudecode/runtime.py:264-319): stop the existing process and reopen
 -- a fresh Claude Code CLI connection resuming the same providerThreadId.
 local function reconcileSession(sessionId, input)
+  if reconcilingSessions[sessionId] ~= nil then
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "Claude Code session reconciliation is already in progress",
+      reconcile = true,
+    }
+  end
   local inp = type(input) == "table" and input or {}
   local spec = sessionSpecs[sessionId]
   local existing = sessions[sessionId]
@@ -326,7 +356,7 @@ local function reconcileSession(sessionId, input)
   reconcilingSessions[sessionId] = rec
 
   local function isClosed()
-    return rec.closed or sessionSpecs[sessionId] ~= spec
+    return rec.closed or reconcilingSessions[sessionId] ~= rec or sessionSpecs[sessionId] ~= spec
   end
 
   local function finish(res)
