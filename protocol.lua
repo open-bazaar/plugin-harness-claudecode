@@ -299,6 +299,9 @@ function P.mapMcpStatus(status)
   if status == "pending" then
     return "connecting"
   end
+  if status == "needs-auth" then
+    return ""
+  end
   return status
 end
 
@@ -313,6 +316,7 @@ function P.readMcpServersFromStatus(statusResponse)
       local name = U.nonEmptyString(item.name)
       if name then
         local status = P.mapMcpStatus(item.status)
+        local auth = (item.status == "needs-auth") and "signed_out" or ""
         local errText = U.nonEmptyString(item.error)
           or (item.status == "failed" and "failed" or "")
         local tools = json.array()
@@ -338,6 +342,9 @@ function P.readMcpServersFromStatus(statusResponse)
         local server = { name = name }
         if status ~= "" then
           server.status = status
+        end
+        if auth ~= "" then
+          server.auth = auth
         end
         if errText ~= "" then
           server.error = errText
@@ -710,7 +717,7 @@ function P.buildApprovalDescription(details)
   return U.capDetailString(table.concat(parts, "\n\n"))
 end
 
-function P.parseApprovalDecision(decision)
+function P.parseApprovalDecision(decision, reason)
   local raw = type(decision) == "string" and U.trim(decision) or ""
   local lower = raw:lower()
   if lower == "approve" or lower == "approve:once" or lower == "approve:session" then
@@ -722,17 +729,18 @@ function P.parseApprovalDecision(decision)
   if lower == "approve:always" then
     return { approved = true, scope = "always" }
   end
+  local extraReason = (type(reason) == "string" and U.trim(reason) ~= "") and U.trim(reason) or nil
   if lower:sub(1, 5) == "deny:" then
-    local reason = U.trim(raw:sub(6))
+    local inlineReason = U.trim(raw:sub(6))
     return {
       approved = false,
-      message = (reason ~= "") and reason or U.DEFAULT_DENY_MESSAGE,
+      message = (inlineReason ~= "") and inlineReason or extraReason or U.DEFAULT_DENY_MESSAGE,
     }
   end
   if lower == "deny" or lower == "" then
-    return { approved = false, message = U.DEFAULT_DENY_MESSAGE }
+    return { approved = false, message = extraReason or U.DEFAULT_DENY_MESSAGE }
   end
-  return { approved = false, message = raw }
+  return { approved = false, message = extraReason or raw }
 end
 
 return P

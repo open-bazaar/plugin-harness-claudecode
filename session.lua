@@ -124,19 +124,56 @@ function ClaudeSession:_failActiveTurn(turn, opts)
   self:_closeActiveTurn(turn)
 
   local msg = U.nonEmptyString(opts.errorMessage) or "Claude turn failed"
-  turn.outcome = { ok = false, err = msg }
+  local reason = opts.failureReason or "execution"
+  local reconcile = opts.reconcile == true
+  local code = U.nonEmptyString(opts.code)
+  local failure = {
+    status = "failed",
+    failureReason = reason,
+    error = msg,
+    reconcile = reconcile,
+  }
+  if code then
+    failure.code = code
+  end
+  turn.outcome = { ok = false, err = msg, failure = failure }
   local ev = {
     type = "turn_failed",
     sessionId = self.sessionId,
     turnId = turn.turnId,
     error = msg,
-    failureReason = opts.failureReason or "execution",
+    failureReason = reason,
   }
-  if opts.reconcile then
+  if reconcile then
     ev.reconcile = true
+  end
+  if code then
+    ev.code = code
   end
   if opts.metadata then
     ev.metadata = opts.metadata
+  end
+  self:_emitEvent(ev)
+  task.wakeup(turn.doneTok)
+end
+
+function ClaudeSession:_cancelActiveTurn(turn, metadata)
+  if not turn or turn.settled then
+    return
+  end
+  turn.settled = true
+  turn.acceptingInput = false
+  self.pendingApprovals = {}
+  self:_closeActiveTurn(turn)
+
+  turn.outcome = { ok = true, value = { status = "cancelled" } }
+  local ev = {
+    type = "turn_cancelled",
+    sessionId = self.sessionId,
+    turnId = turn.turnId,
+  }
+  if metadata then
+    ev.metadata = metadata
   end
   self:_emitEvent(ev)
   task.wakeup(turn.doneTok)
@@ -305,8 +342,14 @@ end
 
 function ClaudeSession:_handleControlCancelRequest(env)
   local reqId = U.nonEmptyString(env.request_id)
-  if reqId then
+  if reqId and self.pendingApprovals[reqId] then
     self.pendingApprovals[reqId] = nil
+    self:_emitEvent({
+      type = "approval_cancelled",
+      sessionId = self.sessionId,
+      turnId = self.activeTurn and self.activeTurn.turnId or "",
+      requestId = reqId,
+    })
   end
 end
 
@@ -599,7 +642,7 @@ function ClaudeSession:_handleUserEnvelope(turn, env)
         end
 
         local ev = {
-          type = "tool_completed",
+          type = (isError == true) and "tool_failed" or "tool_completed",
           sessionId = self.sessionId,
           turnId = turn.turnId,
           toolName = name,
@@ -747,10 +790,16 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
 
   local metadata = P.buildResultMetadata(env)
 
+  if turn.cancelling then
+    self:_cancelActiveTurn(turn, metadata)
+    return
+  end
+
   if U.isJsTruthy(env.deferred_tool_use) then
     self:_failActiveTurn(turn, {
       errorMessage = "Claude deferred a tool without executing it",
       failureReason = "execution",
+      code = "provider_deferred",
       reconcile = false,
       metadata = metadata,
     })
@@ -761,7 +810,8 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
   if env.subtype ~= "success" or env.is_error == true or hasErrors or U.isJsTruthy(env.api_error_status) then
     self:_failActiveTurn(turn, {
       errorMessage = P.extractResultError(env),
-      failureReason = turn.cancelling and "interrupted" or "execution",
+      failureReason = "execution",
+      code = "provider_failed",
       reconcile = false,
       metadata = metadata,
     })
@@ -781,13 +831,20 @@ end
 
 function ClaudeSession:startTurn(input)
   if self.closed or self.broken or self.transport.exited then
-    error("claudecode: session " .. tostring(self.sessionId) .. " is not open", 0)
+    return {
+      status = "failed",
+      failureReason = "unavailable",
+      error = "claudecode: session " .. tostring(self.sessionId) .. " is not open",
+      reconcile = true,
+    }
   end
   if self.activeTurn ~= nil then
-    error(
-      "claudecode: session " .. tostring(self.sessionId) .. " already has an active turn: " .. tostring(self.activeTurn.turnId),
-      0
-    )
+    return {
+      status = "failed",
+      failureReason = "state_mismatch",
+      error = "claudecode: session " .. tostring(self.sessionId) .. " already has an active turn: " .. tostring(self.activeTurn.turnId),
+      reconcile = false,
+    }
   end
 
   local turnId = (type(input) == "table" and not U.isNull(input.turnId)) and tostring(input.turnId) or ""
@@ -821,6 +878,7 @@ function ClaudeSession:startTurn(input)
     self:_failActiveTurn(turn, {
       errorMessage = U.errorMessage(sendErr),
       failureReason = isProtocol and "protocol" or "connection_lost",
+      code = isProtocol and "protocol" or "provider_unknown",
       reconcile = true,
     })
     self:_retireUnusable()
@@ -837,14 +895,22 @@ function ClaudeSession:startTurn(input)
   end
   local outcome = turn.outcome
   if not outcome or not outcome.ok then
-    error(U.errorMessage(outcome and outcome.err or "Claude turn failed"), 0)
+    if outcome and type(outcome.failure) == "table" then
+      return outcome.failure
+    end
+    return {
+      status = "failed",
+      failureReason = "execution",
+      error = U.errorMessage(outcome and outcome.err or "Claude turn failed"),
+      reconcile = false,
+    }
   end
   return outcome.value
 end
 
 function ClaudeSession:steerTurn(turnId, inputText)
   if self.closed or self.broken or self.transport.exited then
-    error("claudecode: session " .. tostring(self.sessionId) .. " is not open", 0)
+    return false
   end
   local turn = self.activeTurn
   if not turn or not turn.acceptingInput or turn.settled then
@@ -857,12 +923,12 @@ function ClaudeSession:steerTurn(turnId, inputText)
   local messageId = U.randomUUID()
   local text = (not U.isNull(inputText)) and tostring(inputText) or ""
   turn.pendingHumanMessages[messageId] = true
-  local ok, err = pcall(function()
+  local ok = pcall(function()
     self.transport:sendEnvelope(P.buildUserEnvelope(text, messageId))
   end)
   if not ok then
     turn.pendingHumanMessages[messageId] = nil
-    error(U.errorMessage(err), 0)
+    return false
   end
   return true
 end
@@ -936,18 +1002,14 @@ function ClaudeSession:cancelTurn(turnId)
           self:_retireUnusable()
         end
       else
-        self:_failActiveTurn(turn, {
-          errorMessage = "Claude turn cancelled (timed out waiting for interrupt result)",
-          failureReason = "interrupted",
-          reconcile = true,
-        })
+        self:_cancelActiveTurn(turn)
         self:_retireUnusable()
       end
     end
   end
 end
 
-function ClaudeSession:respondApproval(requestId, decision)
+function ClaudeSession:respondApproval(requestId, decision, reason)
   if self.closed or self.broken or self.transport.exited then
     return
   end
@@ -957,7 +1019,7 @@ function ClaudeSession:respondApproval(requestId, decision)
   end
   self.pendingApprovals[requestId] = nil
 
-  local parsed = P.parseApprovalDecision(decision)
+  local parsed = P.parseApprovalDecision(decision, reason)
   local payload
   if parsed.approved then
     local updatedInput = {}
@@ -1007,6 +1069,15 @@ function ClaudeSession:startInstructionWatcher()
 
   local configDirRaw = U.nonEmptyString(self.env.CLAUDE_CONFIG_DIR)
   local configDir = configDirRaw and configDirRaw:gsub("/+$", "") or "~/.claude"
+  if
+    configDirRaw
+    and not configDir:match("^/")
+    and not configDir:match("^~")
+    and not configDir:match("^[A-Za-z]:")
+    and ws ~= ""
+  then
+    configDir = ws .. "/" .. configDir
+  end
   for i = 1, #filenames do
     candidates[#candidates + 1] = configDir .. "/" .. filenames[i]
   end
@@ -1078,14 +1149,15 @@ function ClaudeSession:close()
   self.pendingApprovals = {}
   if self.activeTurn and not self.activeTurn.settled then
     local turn = self.activeTurn
-    turn.settled = true
-    turn.acceptingInput = false
-    turn.outcome = {
-      ok = false,
-      err = "claudecode: session " .. tostring(self.sessionId) .. " closed",
-    }
-    self:_closeActiveTurn(turn)
-    task.wakeup(turn.doneTok)
+    if turn.cancelling then
+      self:_cancelActiveTurn(turn)
+    else
+      self:_failActiveTurn(turn, {
+        errorMessage = "claudecode: session " .. tostring(self.sessionId) .. " closed",
+        failureReason = "connection_lost",
+        reconcile = true,
+      })
+    end
   end
   if self.closeFinished then
     return

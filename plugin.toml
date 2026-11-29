@@ -10,6 +10,7 @@ main = "index.lua"
 capabilities = [
   "inspect",
   "quota",
+  "reconcile",
   "steer",
   "approval",
   "background_check",

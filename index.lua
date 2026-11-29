@@ -9,10 +9,29 @@ local ClaudeJsonlTransport = require("transport")
 local ClaudeSession = require("session")
 
 local sessions = {}
+local sessionSpecs = {}
+local reconcilingSessions = {}
 
-local function inspect(_ctx, config)
+local function normalizeInstructions(raw)
+  if U.isArray(raw) then
+    local parts = {}
+    for i = 1, #raw do
+      if not U.isNull(raw[i]) then
+        parts[#parts + 1] = tostring(raw[i])
+      end
+    end
+    return table.concat(parts, "\n\n")
+  end
+  if not U.isNull(raw) then
+    return tostring(raw)
+  end
+  return ""
+end
+
+local function inspect(ctx, config)
   local cfg = type(config) == "table" and config or {}
   local env = U.buildEnv(cfg, {})
+  local workspace = (type(ctx) == "table" and U.nonEmptyString(ctx.workspace)) or ""
   local totalBudgetMs = U.resolveStartupTimeoutMs(cfg)
   local shutdownMs = U.resolveShutdownTimeoutMs(cfg)
   local deadlineMs = U.nowMonotonicMs() + totalBudgetMs
@@ -21,7 +40,7 @@ local function inspect(_ctx, config)
   local transport = nil
 
   local ok, resultOrErr = pcall(function()
-    local ver = U.checkClaudeVersion(env, "", U.remainingMs(deadlineMs))
+    local ver = U.checkClaudeVersion(env, workspace, U.remainingMs(deadlineMs))
     version = ver.version
 
     transport = ClaudeJsonlTransport.new({
@@ -31,7 +50,7 @@ local function inspect(_ctx, config)
         "--output-format", "stream-json",
         "--verbose",
       }),
-      cwd = "",
+      cwd = workspace,
       env = env,
       shutdownTimeoutMs = shutdownMs,
       onEnvelope = function(envObj)
@@ -86,9 +105,10 @@ local function inspect(_ctx, config)
   return failed
 end
 
-local function readQuota(_ctx, config)
+local function readQuota(ctx, config)
   local cfg = type(config) == "table" and config or {}
   local env = U.buildEnv(cfg, {})
+  local workspace = (type(ctx) == "table" and U.nonEmptyString(ctx.workspace)) or ""
   local totalBudgetMs = U.resolveStartupTimeoutMs(cfg)
   local shutdownMs = U.resolveShutdownTimeoutMs(cfg)
   local deadlineMs = U.nowMonotonicMs() + totalBudgetMs
@@ -112,7 +132,7 @@ local function readQuota(_ctx, config)
   local ok, snap = pcall(function()
     transport = ClaudeJsonlTransport.new({
       args = args,
-      cwd = "",
+      cwd = workspace,
       env = env,
       shutdownTimeoutMs = shutdownMs,
       onEnvelope = function(envObj)
@@ -146,13 +166,48 @@ local function readQuota(_ctx, config)
   return nil
 end
 
+local function spawnInitializedSession(spec, providerThreadId, resume, timeoutMs)
+  local deadlineMs = U.nowMonotonicMs() + timeoutMs
+  local versionInfo = U.checkClaudeVersion(spec.env, spec.workspace, U.remainingMs(deadlineMs))
+  local args = U.buildSessionArgs({
+    instructions = spec.instructions,
+    settingsJson = spec.settingsJson,
+    permissionMode = spec.permissionMode,
+    sessionId = (not resume) and providerThreadId or nil,
+    resumeId = resume and providerThreadId or nil,
+    model = spec.model,
+    effort = spec.effort,
+  })
+  local sess = ClaudeSession.new({
+    sessionId = spec.sessionId,
+    providerThreadId = providerThreadId,
+    claudeVersion = versionInfo.version,
+    claudeVersionParts = versionInfo.parts,
+    model = spec.model or "",
+    workspace = spec.workspace,
+    env = spec.env,
+    args = args,
+    shutdownTimeoutMs = spec.shutdownMs,
+    emit = spec.emit,
+  })
+  local initOk, initErr = pcall(function()
+    sess:initialize(U.remainingMs(deadlineMs))
+  end)
+  if not initOk then
+    pcall(function()
+      sess:close()
+    end)
+    error(initErr)
+  end
+  return sess, versionInfo
+end
+
 local function openSession(_ctx, config, input, emit)
   local cfg = type(config) == "table" and config or {}
   local inp = type(input) == "table" and input or {}
 
   local startupMs = U.resolveStartupTimeoutMs(cfg, inp)
   local shutdownMs = U.resolveShutdownTimeoutMs(cfg, inp)
-  local deadlineMs = U.nowMonotonicMs() + startupMs
 
   local resumeId = U.nonEmptyString(inp.resumeSessionId)
   local providerThreadId = resumeId or U.randomUUID()
@@ -168,50 +223,33 @@ local function openSession(_ctx, config, input, emit)
 
   local workspace = U.nonEmptyString(inp.workspace) or ""
   local env = U.buildEnv(cfg, inp.env)
-  local verOk, versionInfo = pcall(function()
-    return U.checkClaudeVersion(env, workspace, U.remainingMs(deadlineMs))
-  end)
-  if not verOk then
-    error(U.errorMessage(versionInfo), 0)
-  end
-
   local model = U.readStringOption(cfg, "model", "model")
   local effort = U.readStringOption(cfg, "effort", "effort")
   local permissionMode = (inp.sandboxPolicy == "danger-full-access") and "bypassPermissions" or "default"
   local settingsJson = json.encode(U.buildSandboxSettings(inp.sandboxPolicy))
+  local instructions = normalizeInstructions(inp.instructions)
 
-  local args = U.buildSessionArgs({
-    instructions = (not U.isNull(inp.instructions)) and tostring(inp.instructions) or "",
-    settingsJson = settingsJson,
-    permissionMode = permissionMode,
-    sessionId = (not resumeId) and providerThreadId or nil,
-    resumeId = resumeId,
-    model = model,
-    effort = effort,
-  })
-
-  local sess = ClaudeSession.new({
+  local spec = {
     sessionId = sessionId,
     providerThreadId = providerThreadId,
-    claudeVersion = versionInfo.version,
-    claudeVersionParts = versionInfo.parts,
-    model = model or "",
     workspace = workspace,
     env = env,
-    args = args,
-    shutdownTimeoutMs = shutdownMs,
+    model = model,
+    effort = effort,
+    permissionMode = permissionMode,
+    settingsJson = settingsJson,
+    instructions = instructions,
+    startupMs = startupMs,
+    shutdownMs = shutdownMs,
     emit = emit,
-  })
+  }
+  sessionSpecs[sessionId] = spec
 
-  local initOk, initErr = pcall(function()
-    sess:initialize(U.remainingMs(deadlineMs))
-  end)
-  if not initOk then
-    pcall(function()
-      sess:close()
-    end)
-    error(U.errorMessage(initErr), 0)
+  local openOk, sessOrErr, versionInfo = pcall(spawnInitializedSession, spec, providerThreadId, resumeId ~= nil, startupMs)
+  if not openOk then
+    error(U.errorMessage(sessOrErr), 0)
   end
+  local sess = sessOrErr
 
   sessions[sessionId] = sess
   sess:startInstructionWatcher()
@@ -220,6 +258,7 @@ local function openSession(_ctx, config, input, emit)
     emit({
       type = "session_started",
       sessionId = sessionId,
+      providerThreadId = providerThreadId,
       model = sess.model,
       metadata = {
         providerThreadId = providerThreadId,
@@ -230,14 +269,153 @@ local function openSession(_ctx, config, input, emit)
 
   return {
     sessionId = sessionId,
+    providerSessionId = providerThreadId,
+    providerThreadId = providerThreadId,
     model = sess.model,
   }
+end
+
+-- 0.3 parity (contrib-claudecode/runtime.py:264-319): stop the existing process and reopen
+-- a fresh Claude Code CLI connection resuming the same providerThreadId.
+local function reconcileSession(sessionId, input)
+  local inp = type(input) == "table" and input or {}
+  local spec = sessionSpecs[sessionId]
+  local existing = sessions[sessionId]
+  sessions[sessionId] = nil
+
+  local providerThreadId = (existing and U.nonEmptyString(existing.providerThreadId))
+    or (spec and U.nonEmptyString(spec.providerThreadId))
+    or U.nonEmptyString(inp.providerThreadId)
+    or U.nonEmptyString(inp.providerSessionId)
+    or nil
+
+  if not providerThreadId then
+    if existing then
+      pcall(function()
+        existing:close()
+      end)
+    end
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "state_mismatch",
+      error = "cannot reconcile without a provider thread",
+      reconcile = false,
+    }
+  end
+  if not spec then
+    if existing then
+      pcall(function()
+        existing:close()
+      end)
+    end
+    return {
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "No session input owns this Claude Code session",
+      reconcile = false,
+    }
+  end
+
+  local rec = {
+    spec = spec,
+    sess = existing,
+    closed = false,
+  }
+  reconcilingSessions[sessionId] = rec
+
+  local function isClosed()
+    return rec.closed or sessionSpecs[sessionId] ~= spec
+  end
+
+  local function finish(res)
+    if reconcilingSessions[sessionId] == rec then
+      reconcilingSessions[sessionId] = nil
+    end
+    return res
+  end
+
+  if existing then
+    pcall(function()
+      existing:close()
+    end)
+    rec.sess = nil
+  end
+
+  if isClosed() then
+    return finish({
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "Claude Code session was closed during reconciliation",
+      reconcile = false,
+    })
+  end
+
+  local timeoutMs = spec.startupMs
+  local rawTimeout = tonumber(inp.timeoutMs)
+  if U.isFiniteNumber(rawTimeout) and rawTimeout > 0 then
+    timeoutMs = U.clampDelayMs(rawTimeout)
+  end
+
+  local openOk, sessOrErr = pcall(spawnInitializedSession, spec, providerThreadId, true, timeoutMs)
+  if not openOk then
+    if isClosed() then
+      return finish({
+        status = "failed",
+        sessionId = tostring(sessionId or ""),
+        failureReason = "unavailable",
+        error = "Claude Code session was closed during reconciliation",
+        reconcile = false,
+      })
+    end
+    local isProtocol = U.isProtocolNotControl(sessOrErr)
+    return finish({
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = isProtocol and "protocol" or "connection_lost",
+      error = U.errorMessage(sessOrErr),
+      reconcile = true,
+    })
+  end
+
+  local sess = sessOrErr
+  rec.sess = sess
+  if isClosed() then
+    pcall(function()
+      sess:close()
+    end)
+    rec.sess = nil
+    return finish({
+      status = "failed",
+      sessionId = tostring(sessionId or ""),
+      failureReason = "unavailable",
+      error = "Claude Code session was closed during reconciliation",
+      reconcile = false,
+    })
+  end
+
+  sessions[sessionId] = sess
+  sess:startInstructionWatcher()
+  return finish({
+    status = "confirmed",
+    sessionId = sessionId,
+    providerSessionId = providerThreadId,
+    providerThreadId = providerThreadId,
+    recoveredTurn = false,
+  })
 end
 
 local function startTurn(sessionId, input)
   local sess = sessions[sessionId]
   if not sess or sess.closed or sess.broken then
-    error("claudecode: session " .. tostring(sessionId) .. " is not open", 0)
+    return {
+      status = "failed",
+      failureReason = "unavailable",
+      error = "claudecode: session " .. tostring(sessionId) .. " is not open",
+      reconcile = true,
+    }
   end
   return sess:startTurn(input)
 end
@@ -245,7 +423,7 @@ end
 local function steerTurn(sessionId, turnId, inputText)
   local sess = sessions[sessionId]
   if not sess or sess.closed or sess.broken then
-    error("claudecode: session " .. tostring(sessionId) .. " is not open", 0)
+    return false
   end
   return sess:steerTurn(turnId, inputText)
 end
@@ -258,13 +436,13 @@ local function cancelTurn(sessionId, turnId)
   sess:cancelTurn(turnId)
 end
 
-local function respondApproval(sessionId, requestId, decision)
+local function respondApproval(sessionId, requestId, decision, reason)
   local sess = sessions[sessionId]
   if not sess or sess.closed or sess.broken then
     return
   end
   local ok, err = pcall(function()
-    sess:respondApproval(requestId, decision)
+    sess:respondApproval(requestId, decision, reason)
   end)
   if not ok then
     error(U.errorMessage(err), 0)
@@ -280,6 +458,19 @@ local function hasBackgroundJob(sessionId)
 end
 
 local function closeSession(sessionId)
+  sessionSpecs[sessionId] = nil
+  local rec = reconcilingSessions[sessionId]
+  if rec then
+    rec.closed = true
+    reconcilingSessions[sessionId] = nil
+    local recSess = rec.sess
+    rec.sess = nil
+    if recSess then
+      pcall(function()
+        recSess:close()
+      end)
+    end
+  end
   local sess = sessions[sessionId]
   if not sess then
     return
@@ -292,6 +483,7 @@ return {
   inspect = inspect,
   readQuota = readQuota,
   openSession = openSession,
+  reconcileSession = reconcileSession,
   startTurn = startTurn,
   steerTurn = steerTurn,
   cancelTurn = cancelTurn,

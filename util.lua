@@ -486,7 +486,7 @@ end
 function U.resolveShutdownTimeoutMs(config, input)
   if type(input) == "table" and not U.isNull(input.shutdownTimeoutMs) then
     local inputMs = tonumber(input.shutdownTimeoutMs)
-    if U.isFiniteNumber(inputMs) and inputMs > 0 then
+    if U.isFiniteNumber(inputMs) and inputMs >= 0 then
       return U.clampDelayMs(inputMs)
     end
   end
@@ -496,7 +496,7 @@ function U.resolveShutdownTimeoutMs(config, input)
       rawSec = config.shutdown_timeout_sec
     end
     local cfgSec = tonumber(rawSec)
-    if U.isFiniteNumber(cfgSec) and cfgSec > 0 then
+    if U.isFiniteNumber(cfgSec) and cfgSec >= 0 then
       return U.clampDelayMs(cfgSec * 1000)
     end
   end
