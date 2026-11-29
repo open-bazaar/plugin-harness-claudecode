@@ -12,5 +12,6 @@
   "refresh_file": "CLAUDE.md",
   "refresh_wait_seconds": 3,
   "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
-  "prepare_script": "tests/prepare-e2e.sh"
+  "prepare_script": "tests/prepare-e2e.sh",
+  "startup_recovery": "claudecode"
 }
