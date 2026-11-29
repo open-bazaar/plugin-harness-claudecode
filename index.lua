@@ -32,15 +32,19 @@ local function inspect(ctx, config)
   local cfg = type(config) == "table" and config or {}
   local env = U.buildEnv(cfg, {})
   local workspace = (type(ctx) == "table" and U.nonEmptyString(ctx.workspace)) or ""
-  local totalBudgetMs = U.resolveStartupTimeoutMs(cfg)
+  -- 0.3 parity (F104, inspection.py:39-62): each stage (version check, process start,
+  -- initialize, list_models, mcp_status) receives the full timeout budget independently.
+  local stageTimeoutMs = U.resolveInspectTimeoutMs(ctx)
   local shutdownMs = U.resolveShutdownTimeoutMs(cfg)
-  local deadlineMs = U.nowMonotonicMs() + totalBudgetMs
+  local stopTimeoutMs = (type(ctx) == "table" and not U.isNull(ctx.timeoutMs))
+    and stageTimeoutMs
+    or shutdownMs
 
   local version = nil
   local transport = nil
 
   local ok, resultOrErr = pcall(function()
-    local ver = U.checkClaudeVersion(env, workspace, U.remainingMs(deadlineMs))
+    local ver = U.checkClaudeVersion(env, workspace, stageTimeoutMs)
     version = ver.version
 
     transport = ClaudeJsonlTransport.new({
@@ -52,7 +56,7 @@ local function inspect(ctx, config)
       }),
       cwd = workspace,
       env = env,
-      shutdownTimeoutMs = shutdownMs,
+      shutdownTimeoutMs = stopTimeoutMs,
       onEnvelope = function(envObj)
         if transport and envObj.type == "control_request" and U.nonEmptyString(envObj.request_id) then
           transport:replyControlError(envObj.request_id, "Unsupported control request subtype")
@@ -62,15 +66,15 @@ local function inspect(ctx, config)
 
     local initialized = transport:control(
       { subtype = "initialize", hooks = json.null },
-      U.remainingMs(deadlineMs)
+      stageTimeoutMs
     )
     local modelsRes = transport:control(
       { subtype = "list_models" },
-      U.remainingMs(deadlineMs)
+      stageTimeoutMs
     )
     local mcpRes = transport:control(
       { subtype = "mcp_status" },
-      U.remainingMs(deadlineMs)
+      stageTimeoutMs
     )
 
     return {
@@ -84,7 +88,7 @@ local function inspect(ctx, config)
 
   if transport then
     pcall(function()
-      transport:close(shutdownMs)
+      transport:close(stopTimeoutMs)
     end)
   end
 
@@ -109,9 +113,10 @@ local function readQuota(ctx, config)
   local cfg = type(config) == "table" and config or {}
   local env = U.buildEnv(cfg, {})
   local workspace = (type(ctx) == "table" and U.nonEmptyString(ctx.workspace)) or ""
-  local totalBudgetMs = U.resolveStartupTimeoutMs(cfg)
+  -- 0.3 parity (F104, runtime.py:183-189): process start, initialize, and get_usage
+  -- each receive the full startup timeout budget independently.
+  local stageTimeoutMs = U.resolveInspectTimeoutMs(ctx)
   local shutdownMs = U.resolveShutdownTimeoutMs(cfg)
-  local deadlineMs = U.nowMonotonicMs() + totalBudgetMs
 
   local args = json.array({
     "-p",
@@ -144,11 +149,11 @@ local function readQuota(ctx, config)
 
     transport:control(
       { subtype = "initialize", hooks = json.null },
-      U.remainingMs(deadlineMs)
+      stageTimeoutMs
     )
     local usageRes = transport:control(
       { subtype = "get_usage", skip_behaviors = true },
-      U.remainingMs(deadlineMs)
+      stageTimeoutMs
     )
     local observedAtMs = time.nowMs()
     return P.parseQuotaSnapshot(type(usageRes) == "table" and usageRes.response or nil, observedAtMs)
@@ -179,6 +184,7 @@ local function spawnInitializedSession(spec, providerThreadId, resume, timeoutMs
     effort = spec.effort,
   })
   local sess = ClaudeSession.new({
+    agentId = spec.agentId,
     sessionId = spec.sessionId,
     providerThreadId = providerThreadId,
     claudeVersion = versionInfo.version,
@@ -235,6 +241,7 @@ local function openSession(_ctx, config, input, emit)
 
   local workspace = U.nonEmptyString(inp.workspace) or ""
   local env = U.buildEnv(cfg, inp.env)
+  local agentId = type(inp.env) == "table" and U.nonEmptyString(inp.env.BCN_AGENT_ID) or nil
   local model = U.readStringOption(cfg, "model", "model")
   local effort = U.readStringOption(cfg, "effort", "effort")
   local permissionMode = (inp.sandboxPolicy == "danger-full-access") and "bypassPermissions" or "default"
@@ -242,6 +249,7 @@ local function openSession(_ctx, config, input, emit)
   local instructions = normalizeInstructions(inp.instructions)
 
   local spec = {
+    agentId = agentId,
     sessionId = sessionId,
     providerThreadId = providerThreadId,
     workspace = workspace,
@@ -262,14 +270,23 @@ local function openSession(_ctx, config, input, emit)
     if sessionSpecs[sessionId] == spec then
       sessionSpecs[sessionId] = nil
     end
-    error(U.errorMessage(sessOrErr), 0)
+    -- 0.3 parity (F103, runtime.py:2580-2583): return structured failure with needs_reconciliation=false.
+    local failed = P.classifyFailure(sessOrErr, false)
+    failed.sessionId = sessionId
+    return failed
   end
   local sess = sessOrErr
   if sessionSpecs[sessionId] ~= spec then
     pcall(function()
       sess:close()
     end)
-    error("Claude Code session was closed during open", 0)
+    return {
+      status = "failed",
+      sessionId = sessionId,
+      failureReason = "unavailable",
+      error = "Claude Code session was closed during open",
+      reconcile = false,
+    }
   end
 
   sessions[sessionId] = sess
@@ -400,14 +417,11 @@ local function reconcileSession(sessionId, input)
         reconcile = false,
       })
     end
-    local isProtocol = U.isProtocolNotControl(sessOrErr)
-    return finish({
-      status = "failed",
-      sessionId = tostring(sessionId or ""),
-      failureReason = isProtocol and "protocol" or "connection_lost",
-      error = U.errorMessage(sessOrErr),
-      reconcile = true,
-    })
+    -- 0.3 parity (F103, protocol.py:103-125, runtime.py:2636-2639): classify exact reason,
+    -- preserve exit code, and only allow reconcile=true for timeout or connection_lost.
+    local failed = P.classifyFailure(sessOrErr, true)
+    failed.sessionId = tostring(sessionId or "")
+    return finish(failed)
   end
 
   local sess = sessOrErr

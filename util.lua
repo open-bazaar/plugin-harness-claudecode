@@ -46,7 +46,9 @@ local ERROR_MT = {
 }
 
 function U.formatExitMessage(info, stderrTail, resultErrorTail)
-  local code = (type(info) == "table" and info.code ~= nil) and info.code or -1
+  local code = (type(info) == "table" and U.isStrictInteger(info.code))
+    and (math.tointeger(info.code) or info.code)
+    or nil
   local sig = (type(info) == "table" and type(info.signal) == "string" and info.signal ~= "")
     and (" (signal=" .. info.signal .. ")")
     or ""
@@ -88,6 +90,42 @@ function U.controlError(message)
   }, ERROR_MT)
 end
 
+function U.timeoutError(message)
+  return setmetatable({
+    _claudeError = true,
+    kind = "timeout",
+    name = "TimeoutError",
+    message = tostring(message or "Claude Code operation timed out"),
+  }, ERROR_MT)
+end
+
+function U.unavailableError(message)
+  return setmetatable({
+    _claudeError = true,
+    kind = "unavailable",
+    name = "FileNotFoundError",
+    message = tostring(message or "Claude executable not found: claude"),
+  }, ERROR_MT)
+end
+
+function U.executionError(message)
+  return setmetatable({
+    _claudeError = true,
+    kind = "execution",
+    name = "ClaudeExecutionError",
+    message = tostring(message or "Claude execution error"),
+  }, ERROR_MT)
+end
+
+function U.processNotRunning(message)
+  return setmetatable({
+    _claudeError = true,
+    kind = "not_running",
+    name = "ClaudeProcessNotRunning",
+    message = tostring(message or "Claude CLI process is unavailable"),
+  }, ERROR_MT)
+end
+
 function U.processExited(info, stderrTail, resultErrorTail)
   local stderrCopy = {}
   if type(stderrTail) == "table" then
@@ -101,32 +139,86 @@ function U.processExited(info, stderrTail, resultErrorTail)
       resultErrCopy[i] = resultErrorTail[i]
     end
   end
+  local code = (type(info) == "table" and U.isStrictInteger(info.code))
+    and (math.tointeger(info.code) or info.code)
+    or nil
   return setmetatable({
     _claudeError = true,
     kind = "exited",
     name = "ClaudeProcessExited",
     message = U.formatExitMessage(info, stderrCopy, resultErrCopy),
-    code = (type(info) == "table" and info.code ~= nil) and info.code or -1,
+    code = code,
     signal = (type(info) == "table" and type(info.signal) == "string") and info.signal or "",
     stderrTail = stderrCopy,
     resultErrorTail = resultErrCopy,
   }, ERROR_MT)
 end
 
-function U.isTransportError(err)
+function U.isClaudeError(err)
   return type(err) == "table" and err._claudeError == true
 end
 
+function U.isTransportError(err)
+  return U.isClaudeError(err)
+    and (
+      err.kind == "transport"
+      or err.kind == "exited"
+      or err.kind == "not_running"
+      or err.kind == "protocol"
+      or err.kind == "control"
+    )
+end
+
+function U.isConnectionTransportError(err)
+  return U.isClaudeError(err)
+    and (err.kind == "transport" or err.kind == "exited" or err.kind == "not_running")
+end
+
 function U.isProtocolError(err)
-  return U.isTransportError(err) and (err.kind == "protocol" or err.kind == "control")
+  return U.isClaudeError(err) and (err.kind == "protocol" or err.kind == "control")
 end
 
 function U.isControlError(err)
-  return U.isTransportError(err) and err.kind == "control"
+  return U.isClaudeError(err) and err.kind == "control"
 end
 
 function U.isProtocolNotControl(err)
-  return U.isTransportError(err) and err.kind == "protocol"
+  return U.isClaudeError(err) and err.kind == "protocol"
+end
+
+function U.isTimeoutError(err)
+  return U.isClaudeError(err) and err.kind == "timeout"
+end
+
+function U.isUnavailableError(err)
+  return U.isClaudeError(err) and err.kind == "unavailable"
+end
+
+function U.isExecutionError(err)
+  return U.isClaudeError(err) and err.kind == "execution"
+end
+
+function U.isProcessExited(err)
+  return U.isClaudeError(err) and err.kind == "exited"
+end
+
+function U.isTimeoutWaitError(err)
+  if U.isTimeoutError(err) then
+    return true
+  end
+  local msg = U.errorMessage(err)
+  return msg == "timeout" or msg:sub(-9) == ": timeout"
+end
+
+function U.isNotFoundSpawnError(msg)
+  if type(msg) ~= "string" then
+    return false
+  end
+  local lower = msg:lower()
+  return lower:find("not found", 1, true) ~= nil
+    or lower:find("no such file", 1, true) ~= nil
+    or lower:find("cannot find the file", 1, true) ~= nil
+    or lower:find("is not in approved", 1, true) ~= nil
 end
 
 function U.errorMessage(err)
@@ -270,6 +362,36 @@ function U.randomUUID()
     .. "-" .. hex:sub(21, 32)
 end
 
+function U.randomUUIDv7()
+  local ms = math.tointeger(time.nowMs()) or math.floor(time.nowMs())
+  local rand = crypto.randomBytes(10)
+  local r = { string.byte(rand, 1, 10) }
+  local b = {
+    (ms >> 40) & 0xff,
+    (ms >> 32) & 0xff,
+    (ms >> 24) & 0xff,
+    (ms >> 16) & 0xff,
+    (ms >> 8) & 0xff,
+    ms & 0xff,
+    (r[1] & 0x0f) | 0x70,
+    r[2],
+    (r[3] & 0x3f) | 0x80,
+    r[4],
+    r[5],
+    r[6],
+    r[7],
+    r[8],
+    r[9],
+    r[10],
+  }
+  local hex = crypto.hexEncode(string.char(table.unpack(b, 1, 16)))
+  return hex:sub(1, 8)
+    .. "-" .. hex:sub(9, 12)
+    .. "-" .. hex:sub(13, 16)
+    .. "-" .. hex:sub(17, 20)
+    .. "-" .. hex:sub(21, 32)
+end
+
 -- Pure-Lua ISO 8601 / RFC 3339 timestamp parser returning Unix epoch milliseconds.
 local function isLeapYear(y)
   return (y % 4 == 0 and y % 100 ~= 0) or (y % 400 == 0)
@@ -395,10 +517,17 @@ function U.nowMonotonicMs()
   return time.nowMs()
 end
 
+function U.nowMonotonicNs()
+  if time and type(time.monotonicNs) == "function" then
+    return time.monotonicNs()
+  end
+  return U.nowMonotonicMs() * 1000000
+end
+
 function U.remainingMs(deadlineMs)
   local rem = deadlineMs - U.nowMonotonicMs()
   if rem <= 0 then
-    error(U.transportError("Claude Code operation timed out"))
+    error(U.timeoutError("Claude Code operation timed out"))
   end
   return U.clampDelayMs(rem)
 end
@@ -463,41 +592,31 @@ function U.readStringOption(config, camelKey, snakeKey)
     or (snakeKey and U.nonEmptyString(config[snakeKey]) or nil)
 end
 
-function U.resolveStartupTimeoutMs(config, input)
+function U.resolveInspectTimeoutMs(ctx)
+  if type(ctx) == "table" and not U.isNull(ctx.timeoutMs) then
+    local ms = tonumber(ctx.timeoutMs)
+    if U.isFiniteNumber(ms) and ms > 0 then
+      return U.clampDelayMs(ms)
+    end
+  end
+  return U.DEFAULT_STARTUP_TIMEOUT_SEC * 1000
+end
+
+function U.resolveStartupTimeoutMs(_config, input)
   if type(input) == "table" and not U.isNull(input.startupTimeoutMs) then
     local inputMs = tonumber(input.startupTimeoutMs)
     if U.isFiniteNumber(inputMs) and inputMs > 0 then
       return U.clampDelayMs(inputMs)
     end
   end
-  if type(config) == "table" then
-    local rawSec = config.startupTimeoutSec
-    if U.isNull(rawSec) then
-      rawSec = config.startup_timeout_sec
-    end
-    local cfgSec = tonumber(rawSec)
-    if U.isFiniteNumber(cfgSec) and cfgSec > 0 then
-      return U.clampDelayMs(cfgSec * 1000)
-    end
-  end
   return U.DEFAULT_STARTUP_TIMEOUT_SEC * 1000
 end
 
-function U.resolveShutdownTimeoutMs(config, input)
+function U.resolveShutdownTimeoutMs(_config, input)
   if type(input) == "table" and not U.isNull(input.shutdownTimeoutMs) then
     local inputMs = tonumber(input.shutdownTimeoutMs)
     if U.isFiniteNumber(inputMs) and inputMs >= 0 then
       return U.clampDelayMs(inputMs)
-    end
-  end
-  if type(config) == "table" then
-    local rawSec = config.shutdownTimeoutSec
-    if U.isNull(rawSec) then
-      rawSec = config.shutdown_timeout_sec
-    end
-    local cfgSec = tonumber(rawSec)
-    if U.isFiniteNumber(cfgSec) and cfgSec >= 0 then
-      return U.clampDelayMs(cfgSec * 1000)
     end
   end
   return U.DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000
@@ -638,10 +757,14 @@ end
 function U.checkClaudeVersion(env, cwd, timeoutMs)
   local res = U.runCollect("claude", { "--version" }, env, cwd, timeoutMs)
   if res.spawnError then
-    error(U.transportError(U.nonEmptyString(res.stderr) or "claude executable not found"))
+    local msg = U.nonEmptyString(res.stderr) or "Claude executable not found: claude"
+    if U.isNotFoundSpawnError(msg) then
+      error(U.unavailableError(msg))
+    end
+    error(U.executionError(msg))
   end
   if res.timedOut then
-    error(U.transportError("claude --version timed out"))
+    error(U.timeoutError("claude --version timed out"))
   end
   local text = U.trim(res.stdout)
   local parts = U.parseSemverParts(text)
@@ -659,12 +782,29 @@ function U.checkClaudeVersion(env, cwd, timeoutMs)
   return { parts = parts, version = U.formatSemver(parts) }
 end
 
--- Staged process shutdown: closeStdin (0.6x) -> SIGTERM (0.9x) -> SIGKILL (1.0x).
+-- Staged process shutdown: snapshotChildren -> closeStdin (0.6x) -> SIGTERM (0.9x) -> SIGKILL (1.0x).
+-- 0.3 parity (F105, process.py:258-313): always capture live descendants BEFORE closing stdin or
+-- signaling so detached/reparented grandchildren are terminated by killTree, even on zero budget.
 function U.stopProcessStaged(proc, timeoutMs)
   if not proc then
     return
   end
-  local totalMs = math.max(300, U.clampDelayMs(timeoutMs or (U.DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000)))
+  if type(proc.snapshotChildren) == "function" then
+    pcall(proc.snapshotChildren, proc)
+  end
+
+  local rawMs = timeoutMs
+  if rawMs == nil then
+    rawMs = U.DEFAULT_SHUTDOWN_TIMEOUT_SEC * 1000
+  end
+  local totalMs = U.clampDelayMs(rawMs)
+
+  if totalMs <= 0 then
+    pcall(proc.closeStdin, proc)
+    pcall(proc.kill, proc)
+    return
+  end
+
   local exited = false
   local stageTok = nil
 
@@ -711,7 +851,7 @@ function U.stopProcessStaged(proc, timeoutMs)
 
   -- Stage 3: SIGKILL + wait (0.9x -> 1.0x).
   pcall(proc.kill, proc)
-  local stage3Ms = math.max(200, totalMs - stage1Ms - stage2Ms)
+  local stage3Ms = math.max(50, totalMs - stage1Ms - stage2Ms)
   waitStage(stage3Ms)
 end
 

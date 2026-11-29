@@ -2,6 +2,7 @@
 -- inspect/quota parsers, and tool/usage/approval/result helpers.
 
 local json = require("bazaar.json")
+local time = require("bazaar.time")
 
 local U = require("util")
 
@@ -292,15 +293,33 @@ function P.readModelsFromList(listResponse)
   return models
 end
 
+local MCP_CONNECTION_MAP = {
+  connected = "connected",
+  pending = "connecting",
+  disabled = "disabled",
+  failed = "failed",
+}
+
+function P.mapMcpConnection(status)
+  if type(status) ~= "string" or status == "" then
+    return nil
+  end
+  return MCP_CONNECTION_MAP[status]
+end
+
+function P.mapMcpAuth(status)
+  if status == "needs-auth" then
+    return "signed_out"
+  end
+  return nil
+end
+
 function P.mapMcpStatus(status)
   if type(status) ~= "string" or status == "" then
     return ""
   end
   if status == "pending" then
     return "connecting"
-  end
-  if status == "needs-auth" then
-    return ""
   end
   return status
 end
@@ -315,8 +334,9 @@ function P.readMcpServersFromStatus(statusResponse)
     if U.isPlainObject(item) then
       local name = U.nonEmptyString(item.name)
       if name then
+        local connection = P.mapMcpConnection(item.status)
+        local auth = P.mapMcpAuth(item.status)
         local status = P.mapMcpStatus(item.status)
-        local auth = (item.status == "needs-auth") and "signed_out" or ""
         local errText = U.nonEmptyString(item.error)
           or (item.status == "failed" and "failed" or "")
         local tools = json.array()
@@ -340,11 +360,14 @@ function P.readMcpServersFromStatus(statusResponse)
           end
         end
         local server = { name = name }
+        if connection then
+          server.connection = connection
+        end
+        if auth then
+          server.auth = auth
+        end
         if status ~= "" then
           server.status = status
-        end
-        if auth ~= "" then
-          server.auth = auth
         end
         if errText ~= "" then
           server.error = errText
@@ -717,17 +740,65 @@ function P.buildApprovalDescription(details)
   return U.capDetailString(table.concat(parts, "\n\n"))
 end
 
+-- 0.3 parity (approval.py:32-59, F100): require both valid control request_id and valid
+-- tool_use_id; expose tool_use_id as public ApprovalRequest.requestId and keep controlRequestId
+-- separate for the CLI control_response envelope.
+function P.parseApprovalRequest(envelope, sessionId, turnId)
+  if not U.isPlainObject(envelope) or envelope.type ~= "control_request" then
+    error(U.protocolError("message is not a control request"))
+  end
+  local controlRequestId = U.nonEmptyString(envelope.request_id)
+  if not controlRequestId then
+    error(U.protocolError("permission control request requires a request_id"))
+  end
+  local req = envelope.request
+  if not U.isPlainObject(req) or req.subtype ~= "can_use_tool" then
+    error(U.protocolError("unsupported Claude control request subtype"))
+  end
+  local toolUseId = U.nonEmptyString(req.tool_use_id)
+  if not toolUseId then
+    error(U.protocolError("permission request requires a tool_use_id"))
+  end
+  local toolName = U.nonEmptyString(req.tool_name)
+  if not toolName then
+    error(U.protocolError("permission request requires a tool_name"))
+  end
+  local toolInput = req.input
+  if not U.isPlainObject(toolInput) then
+    error(U.protocolError("permission request input must be an object"))
+  end
+
+  local details = P.buildApprovalDetails(req, toolInput)
+  local title = U.nonEmptyString(req.title)
+    or U.nonEmptyString(req.display_name)
+    or ("Allow Claude tool: " .. toolName)
+  local description = P.buildApprovalDescription(details)
+
+  return {
+    controlRequestId = controlRequestId,
+    toolUseId = toolUseId,
+    toolName = toolName,
+    toolInput = toolInput,
+    title = title,
+    description = description,
+    request = {
+      requestId = toolUseId,
+      sessionId = sessionId,
+      action = toolName,
+      createdAtMs = time.nowMs(),
+      turnId = turnId,
+      details = details,
+    },
+  }
+end
+
+-- 0.3 parity (approval.py:64-74, F101): Claude Code ONLY offers ONCE approval (never session/always
+-- and never sends updatedPermissions).
 function P.parseApprovalDecision(decision, reason)
   local raw = type(decision) == "string" and U.trim(decision) or ""
   local lower = raw:lower()
-  if lower == "approve" or lower == "approve:once" or lower == "approve:session" then
-    return {
-      approved = true,
-      scope = (lower == "approve:session") and "session" or "once",
-    }
-  end
-  if lower == "approve:always" then
-    return { approved = true, scope = "always" }
+  if lower == "approve" or lower == "approve:once" then
+    return { approved = true, scope = "once" }
   end
   local extraReason = (type(reason) == "string" and U.trim(reason) ~= "") and U.trim(reason) or nil
   if lower:sub(1, 5) == "deny:" then
@@ -740,7 +811,67 @@ function P.parseApprovalDecision(decision, reason)
   if lower == "deny" or lower == "" then
     return { approved = false, message = extraReason or U.DEFAULT_DENY_MESSAGE }
   end
+  if lower:sub(1, 8) == "approve:" then
+    return {
+      approved = false,
+      message = extraReason or ("Unsupported approval scope: " .. raw),
+    }
+  end
   return { approved = false, message = extraReason or raw }
+end
+
+function P.buildApprovalResponse(approval, requestId, decision, reason)
+  if type(approval) ~= "table" or type(approval.request) ~= "table" or requestId ~= approval.request.requestId then
+    error(U.protocolError("approval result request id does not match tool use"))
+  end
+  local parsed = P.parseApprovalDecision(decision, reason)
+  if parsed.approved then
+    local updatedInput = {}
+    for k, v in pairs(approval.toolInput) do
+      updatedInput[k] = v
+    end
+    return {
+      behavior = "allow",
+      updatedInput = updatedInput,
+    }
+  end
+  return {
+    behavior = "deny",
+    message = parsed.message,
+  }
+end
+
+-- 0.3 parity (protocol.py:103-125, F103): distinguish execution / protocol / timeout /
+-- connection_lost / unavailable, preserve process exit code, and only mark reconcile=true
+-- for timeout or connection_lost when caller permits reconciliation.
+function P.classifyFailure(err, needsReconciliation)
+  local reason
+  if U.isControlError(err) then
+    reason = "execution"
+  elseif U.isProtocolNotControl(err) then
+    reason = "protocol"
+  elseif U.isTimeoutError(err) then
+    reason = "timeout"
+  elseif U.isConnectionTransportError(err) then
+    reason = "connection_lost"
+  elseif U.isUnavailableError(err) then
+    reason = "unavailable"
+  else
+    reason = "execution"
+  end
+  local canReconcile = (needsReconciliation == true)
+    and (reason == "timeout" or reason == "connection_lost")
+  local out = {
+    status = "failed",
+    failureReason = reason,
+    error = U.errorMessage(err),
+    reconcile = canReconcile,
+  }
+  if U.isProcessExited(err) and err.code ~= nil then
+    out.code = tostring(err.code)
+    out.exitCode = err.code
+  end
+  return out
 end
 
 return P

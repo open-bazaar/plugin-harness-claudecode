@@ -4,12 +4,14 @@
 local json = require("bazaar.json")
 local log = require("bazaar.log")
 local task = require("bazaar.task")
+local time = require("bazaar.time")
 local timers = require("bazaar.timers")
 local fsOk, fsMod = pcall(require, "bazaar.fs")
 local fs = fsOk and fsMod or nil
 
 local U = require("util")
 local P = require("protocol")
+local SourceAudit = require("source")
 local ClaudeJsonlTransport = require("transport")
 
 local ClaudeSession = {}
@@ -32,20 +34,29 @@ function ClaudeSession.new(opts)
   self.expiredEmitted = false
   self.closeFinished = false
   self._closingTok = nil
+  self._currentRaw = nil
 
   self.providerCycle = P.newProviderCycleStateMachine()
   self.activeTurn = nil
   self.activeBackgroundTaskIds = {}
-  self.pendingApprovals = {} -- controlRequestId -> { controlRequestId, toolUseId, toolName, toolInput, permissionSuggestions }
+  self.pendingApprovals = {} -- toolUseId -> approval envelope (F100)
+  self.pendingApprovalsByControlId = {} -- controlRequestId -> toolUseId
 
   self.watchTimer = nil
   self.watchStopped = false
+
+  self.sourceAudit = SourceAudit.new({
+    agentId = opts.agentId,
+    sessionId = self.sessionId,
+    providerSessionId = self.providerThreadId,
+  })
 
   self.transport = ClaudeJsonlTransport.new({
     args = opts.args,
     cwd = self.workspace,
     env = self.env,
     shutdownTimeoutMs = self.shutdownTimeoutMs,
+    sourceAudit = self.sourceAudit,
     onEnvelope = function(envObj)
       self:_handleEnvelope(envObj)
     end,
@@ -64,10 +75,53 @@ function ClaudeSession:initialize(timeoutMs)
   return self.transport:control({ subtype = "initialize", hooks = json.null }, timeoutMs)
 end
 
-function ClaudeSession:_emitEvent(ev)
-  if self.emit then
-    self.emit(ev)
+function ClaudeSession:_clearPendingApprovals()
+  self.pendingApprovals = {}
+  self.pendingApprovalsByControlId = {}
+end
+
+function ClaudeSession:_emitEvent(ev, rawEnvelope)
+  if not self.emit then
+    return
   end
+  if U.nonEmptyString(self.providerThreadId) then
+    if not U.nonEmptyString(ev.providerSessionId) then
+      ev.providerSessionId = self.providerThreadId
+    end
+    if not U.nonEmptyString(ev.providerThreadId) then
+      ev.providerThreadId = self.providerThreadId
+    end
+  end
+  local meta = type(ev.metadata) == "table" and ev.metadata or {}
+  if meta.provider == nil then
+    meta.provider = "claudecode"
+  end
+  if U.nonEmptyString(self.providerThreadId) and meta.provider_session_id == nil then
+    meta.provider_session_id = self.providerThreadId
+  end
+  if meta.occurred_at_ms == nil then
+    meta.occurred_at_ms = time.nowMs()
+  end
+  local raw = nil
+  if rawEnvelope ~= false then
+    raw = rawEnvelope ~= nil and rawEnvelope or self._currentRaw
+  end
+  if type(raw) == "table" then
+    local kind = U.nonEmptyString(raw.type)
+    local subtype = U.nonEmptyString(raw.subtype)
+    if meta.provider_event == nil then
+      if kind and subtype then
+        meta.provider_event = kind .. "." .. subtype
+      elseif kind then
+        meta.provider_event = kind
+      end
+    end
+    if meta.raw == nil then
+      meta.raw = raw
+    end
+  end
+  ev.metadata = meta
+  self.emit(ev)
 end
 
 function ClaudeSession:_emitSessionExpired(metadata)
@@ -79,7 +133,7 @@ function ClaudeSession:_emitSessionExpired(metadata)
   if metadata then
     ev.metadata = metadata
   end
-  self:_emitEvent(ev)
+  self:_emitEvent(ev, false)
 end
 
 function ClaudeSession:_retireUnusable()
@@ -103,6 +157,9 @@ end
 function ClaudeSession:_closeActiveTurn(turn)
   if self.activeTurn == turn then
     self.activeTurn = nil
+    if self.sourceAudit then
+      self.sourceAudit.turnId = nil
+    end
     self.providerCycle:foregroundClosed()
   end
   if turn.cancelWaitTok ~= nil then
@@ -120,7 +177,7 @@ function ClaudeSession:_failActiveTurn(turn, opts)
   end
   turn.settled = true
   turn.acceptingInput = false
-  self.pendingApprovals = {}
+  self:_clearPendingApprovals()
   self:_closeActiveTurn(turn)
 
   local msg = U.nonEmptyString(opts.errorMessage) or "Claude turn failed"
@@ -136,6 +193,9 @@ function ClaudeSession:_failActiveTurn(turn, opts)
   if code then
     failure.code = code
   end
+  if opts.exitCode ~= nil then
+    failure.exitCode = opts.exitCode
+  end
   turn.outcome = { ok = false, err = msg, failure = failure }
   local ev = {
     type = "turn_failed",
@@ -150,20 +210,24 @@ function ClaudeSession:_failActiveTurn(turn, opts)
   if code then
     ev.code = code
   end
-  if opts.metadata then
-    ev.metadata = opts.metadata
+  if opts.metadata or opts.exitCode ~= nil then
+    local meta = type(opts.metadata) == "table" and opts.metadata or {}
+    if opts.exitCode ~= nil and meta.exitCode == nil then
+      meta.exitCode = opts.exitCode
+    end
+    ev.metadata = meta
   end
-  self:_emitEvent(ev)
+  self:_emitEvent(ev, opts.rawEnvelope)
   task.wakeup(turn.doneTok)
 end
 
-function ClaudeSession:_cancelActiveTurn(turn, metadata)
+function ClaudeSession:_cancelActiveTurn(turn, metadata, rawEnvelope)
   if not turn or turn.settled then
     return
   end
   turn.settled = true
   turn.acceptingInput = false
-  self.pendingApprovals = {}
+  self:_clearPendingApprovals()
   self:_closeActiveTurn(turn)
 
   turn.outcome = { ok = true, value = { status = "cancelled" } }
@@ -175,17 +239,17 @@ function ClaudeSession:_cancelActiveTurn(turn, metadata)
   if metadata then
     ev.metadata = metadata
   end
-  self:_emitEvent(ev)
+  self:_emitEvent(ev, rawEnvelope)
   task.wakeup(turn.doneTok)
 end
 
-function ClaudeSession:_completeActiveTurn(turn, resultSummary, metadata)
+function ClaudeSession:_completeActiveTurn(turn, resultSummary, metadata, rawEnvelope)
   if not turn or turn.settled then
     return
   end
   turn.settled = true
   turn.acceptingInput = false
-  self.pendingApprovals = {}
+  self:_clearPendingApprovals()
   self:_closeActiveTurn(turn)
 
   turn.outcome = { ok = true, value = resultSummary }
@@ -197,34 +261,41 @@ function ClaudeSession:_completeActiveTurn(turn, resultSummary, metadata)
   if metadata then
     ev.metadata = metadata
   end
-  self:_emitEvent(ev)
+  self:_emitEvent(ev, rawEnvelope)
   task.wakeup(turn.doneTok)
 end
 
 function ClaudeSession:_handleFatalError(err)
   self.broken = true
-  self.pendingApprovals = {}
-  local isProtocol = U.isProtocolNotControl(err)
+  self:_clearPendingApprovals()
+  local classified = P.classifyFailure(err, true)
   if self.activeTurn then
     self:_failActiveTurn(self.activeTurn, {
-      errorMessage = U.errorMessage(err),
-      failureReason = isProtocol and "protocol" or "connection_lost",
-      reconcile = true,
+      errorMessage = classified.error,
+      failureReason = classified.failureReason,
+      code = classified.code or (classified.failureReason == "protocol" and "protocol" or nil),
+      exitCode = classified.exitCode,
+      reconcile = classified.reconcile,
     })
   end
+  self._currentRaw = nil
   self:_retireUnusable()
 end
 
 function ClaudeSession:_handleUnexpectedExit(err)
   self.closed = true
   self.broken = true
-  self.pendingApprovals = {}
+  self:_clearPendingApprovals()
   self:_stopWatcher()
+  local classified = P.classifyFailure(err, true)
   if self.activeTurn then
     self:_failActiveTurn(self.activeTurn, {
-      errorMessage = U.errorMessage(err),
-      failureReason = "connection_lost",
-      reconcile = true,
+      errorMessage = classified.error,
+      failureReason = classified.failureReason,
+      code = classified.code,
+      exitCode = classified.exitCode,
+      reconcile = classified.reconcile,
+      rawEnvelope = false,
     })
   end
   self:_emitSessionExpired({ reason = "process_exited", preserveThread = true })
@@ -284,72 +355,54 @@ function ClaudeSession:_observeBackgroundTasks(env)
 end
 
 function ClaudeSession:_handleIncomingControlRequest(env)
-  local reqId = env.request_id
-  if not U.nonEmptyString(reqId) then
+  local controlReqId = U.nonEmptyString(env.request_id)
+  if not controlReqId then
     error(U.protocolError("incoming control request requires a request_id"))
   end
-  local req = env.request
-  if not U.isPlainObject(req) or req.subtype ~= "can_use_tool" then
-    self.transport:replyControlError(reqId, "Unsupported control request subtype")
-    return
-  end
   if not self.activeTurn then
-    self.transport:replyControlError(reqId, "Claude control request has no active turn handler")
+    self.transport:replyControlError(controlReqId, "Claude control request has no active turn handler")
     return
   end
 
-  local toolUseId = U.nonEmptyString(req.tool_use_id)
-  local toolName = U.nonEmptyString(req.tool_name)
-  local toolInput = U.isPlainObject(req.input) and req.input or nil
-  if not toolName or toolInput == nil then
-    self.transport:replyControlError(reqId, "Invalid can_use_tool control request")
+  local parseOk, approvalOrErr = pcall(P.parseApprovalRequest, env, self.sessionId, self.activeTurn.turnId)
+  if not parseOk then
+    log.warn("Claude control request handler failed", {
+      provider_request_id = controlReqId,
+      error = U.errorMessage(approvalOrErr),
+    })
+    self.transport:replyControlError(controlReqId, U.errorMessage(approvalOrErr))
     return
   end
+  local approval = approvalOrErr
 
-  local permissionSuggestions = (U.isArray(req.permission_suggestions) and #req.permission_suggestions > 0)
-    and req.permission_suggestions
-    or nil
-
-  self.pendingApprovals[reqId] = {
-    controlRequestId = reqId,
-    toolUseId = toolUseId or reqId,
-    toolName = toolName,
-    toolInput = toolInput,
-    permissionSuggestions = permissionSuggestions,
-  }
-
-  local details = P.buildApprovalDetails(req, toolInput)
-  local title = U.nonEmptyString(req.title)
-    or U.nonEmptyString(req.display_name)
-    or ("Allow Claude tool: " .. toolName)
-  local description = P.buildApprovalDescription(details)
-  local allowedScopes = permissionSuggestions
-    and json.array({ "once", "always" })
-    or json.array({ "once" })
+  self.pendingApprovals[approval.toolUseId] = approval
+  self.pendingApprovalsByControlId[approval.controlRequestId] = approval.toolUseId
 
   self:_emitEvent({
     type = "approval_requested",
     sessionId = self.sessionId,
     turnId = self.activeTurn.turnId,
-    requestId = reqId,
-    title = title,
-    description = description,
-    action = toolName,
-    allowedScopes = allowedScopes,
-    details = details,
-  })
+    requestId = approval.request.requestId,
+    title = approval.title,
+    description = approval.description,
+    action = approval.toolName,
+    allowedScopes = json.array({ "once" }),
+    details = approval.request.details,
+  }, env)
 end
 
 function ClaudeSession:_handleControlCancelRequest(env)
-  local reqId = U.nonEmptyString(env.request_id)
-  if reqId and self.pendingApprovals[reqId] then
-    self.pendingApprovals[reqId] = nil
+  local controlReqId = U.nonEmptyString(env.request_id)
+  local toolUseId = controlReqId and self.pendingApprovalsByControlId[controlReqId] or nil
+  if toolUseId and self.pendingApprovals[toolUseId] then
+    self.pendingApprovalsByControlId[controlReqId] = nil
+    self.pendingApprovals[toolUseId] = nil
     self:_emitEvent({
       type = "approval_cancelled",
       sessionId = self.sessionId,
       turnId = self.activeTurn and self.activeTurn.turnId or "",
-      requestId = reqId,
-    })
+      requestId = toolUseId,
+    }, env)
   end
 end
 
@@ -362,12 +415,19 @@ function ClaudeSession:_handleConversationReset(env)
       errorMessage = "Claude conversation was reset",
       failureReason = "connection_lost",
       reconcile = true,
+      rawEnvelope = env,
     })
   end
   self:_retireUnusable()
 end
 
 function ClaudeSession:_handleEnvelope(env)
+  self._currentRaw = env
+  self:_handleEnvelopeBody(env)
+  self._currentRaw = nil
+end
+
+function ClaudeSession:_handleEnvelopeBody(env)
   if env.type == "control_request" then
     self:_handleIncomingControlRequest(env)
     return
@@ -729,6 +789,7 @@ function ClaudeSession:_handleSystemEnvelope(turn, env)
 end
 
 function ClaudeSession:_handleResultEnvelope(turn, env)
+  self._currentRaw = env
   if type(env.subtype) ~= "string" or type(env.is_error) ~= "boolean" then
     error(U.protocolError("Claude result fields are invalid"))
   end
@@ -762,22 +823,21 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
     error(U.protocolError("Claude result total_cost_usd must be numeric"))
   end
 
+  -- 0.3 parity (events.py:329-355, F102): ONLY modelUsage populates session totals;
+  -- when modelUsage is absent, leave total unset (json.null) and report single-turn usage
+  -- exclusively in last while preserving total_cost_usd as cumulative cost.
   if hasUsage or hasModelUsage or hasCost then
     local last = hasUsage and P.parseTurnUsage(usage) or nil
-    local total = hasModelUsage and P.parseSessionUsage(modelUsage) or {}
-    local usagePayload = { total = total }
+    local usagePayload = {
+      total = hasModelUsage and P.parseSessionUsage(modelUsage) or json.null,
+    }
     if last then
       usagePayload.last = last
-      if not hasModelUsage then
-        -- When modelUsage is absent, expose turn deltas as non-cumulative fallback for host tracking.
-        for k, v in pairs(last) do
-          usagePayload[k] = v
-        end
-        usagePayload.cumulative = false
-      end
     end
     if hasCost then
       usagePayload.costUsd = tonumber(cost)
+    elseif hasModelUsage then
+      usagePayload.costUsd = json.null
     end
     self:_emitEvent({
       type = "usage_updated",
@@ -785,13 +845,13 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
       turnId = turn.turnId,
       model = self.model,
       usage = usagePayload,
-    })
+    }, env)
   end
 
   local metadata = P.buildResultMetadata(env)
 
   if turn.cancelling then
-    self:_cancelActiveTurn(turn, metadata)
+    self:_cancelActiveTurn(turn, metadata, env)
     return
   end
 
@@ -802,6 +862,7 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
       code = "provider_deferred",
       reconcile = false,
       metadata = metadata,
+      rawEnvelope = env,
     })
     return
   end
@@ -814,6 +875,7 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
       code = "provider_failed",
       reconcile = false,
       metadata = metadata,
+      rawEnvelope = env,
     })
     return
   end
@@ -822,7 +884,7 @@ function ClaudeSession:_handleResultEnvelope(turn, env)
     subtype = env.subtype,
     numTurns = env.num_turns,
     durationMs = env.duration_ms,
-  }, metadata)
+  }, metadata, env)
 end
 
 -- ---------------------------------------------------------------------------
@@ -867,6 +929,10 @@ function ClaudeSession:startTurn(input)
     outcome = nil,
   }
   self.activeTurn = turn
+  self._currentRaw = {}
+  if self.sourceAudit then
+    self.sourceAudit.turnId = turnId
+  end
 
   local inputText = (type(input) == "table" and not U.isNull(input.inputText)) and tostring(input.inputText) or ""
   local sendOk, sendErr = pcall(function()
@@ -874,12 +940,16 @@ function ClaudeSession:startTurn(input)
   end)
   if not sendOk then
     turn.pendingHumanMessages[messageId] = nil
-    local isProtocol = U.isProtocolNotControl(sendErr)
+    local classified = P.classifyFailure(sendErr, true)
+    local defaultCode = classified.failureReason == "protocol" and "protocol"
+      or (classified.failureReason == "execution" and "provider_failed" or "provider_unknown")
     self:_failActiveTurn(turn, {
-      errorMessage = U.errorMessage(sendErr),
-      failureReason = isProtocol and "protocol" or "connection_lost",
-      code = isProtocol and "protocol" or "provider_unknown",
-      reconcile = true,
+      errorMessage = classified.error,
+      failureReason = classified.failureReason,
+      code = classified.code or defaultCode,
+      exitCode = classified.exitCode,
+      reconcile = classified.reconcile,
+      rawEnvelope = {},
     })
     self:_retireUnusable()
   else
@@ -887,7 +957,10 @@ function ClaudeSession:startTurn(input)
       type = "turn_started",
       sessionId = self.sessionId,
       turnId = turnId,
-    })
+      metadata = {
+        provider_thread_id = self.providerThreadId,
+      },
+    }, {})
   end
 
   if not turn.settled then
@@ -948,14 +1021,14 @@ function ClaudeSession:cancelTurn(turnId)
   end
 
   -- Unblock any pending permission prompt so the CLI can process interrupt cleanly.
-  local pendingIds = {}
-  for reqId in pairs(self.pendingApprovals) do
-    pendingIds[#pendingIds + 1] = reqId
+  local pendingList = {}
+  for _, approval in pairs(self.pendingApprovals) do
+    pendingList[#pendingList + 1] = approval
   end
-  for i = 1, #pendingIds do
-    local reqId = pendingIds[i]
-    self.pendingApprovals[reqId] = nil
-    self.transport:replyControlSuccessDetached(reqId, {
+  self:_clearPendingApprovals()
+  for i = 1, #pendingList do
+    local approval = pendingList[i]
+    self.transport:replyControlSuccessDetached(approval.controlRequestId, {
       behavior = "deny",
       message = "Turn cancelled.",
     })
@@ -994,15 +1067,19 @@ function ClaudeSession:cancelTurn(turnId)
           self:_handleResultEnvelope(turn, resultEnv)
         end)
         if not resOk then
+          local classified = P.classifyFailure(resErr, true)
           self:_failActiveTurn(turn, {
-            errorMessage = U.errorMessage(resErr),
-            failureReason = "interrupted",
-            reconcile = true,
+            errorMessage = classified.error,
+            failureReason = classified.failureReason,
+            code = classified.code,
+            exitCode = classified.exitCode,
+            reconcile = classified.reconcile,
+            rawEnvelope = resultEnv,
           })
           self:_retireUnusable()
         end
       else
-        self:_cancelActiveTurn(turn)
+        self:_cancelActiveTurn(turn, nil, false)
         self:_retireUnusable()
       end
     end
@@ -1017,30 +1094,11 @@ function ClaudeSession:respondApproval(requestId, decision, reason)
   if not pending then
     return
   end
+  local payload = P.buildApprovalResponse(pending, requestId, decision, reason)
   self.pendingApprovals[requestId] = nil
+  self.pendingApprovalsByControlId[pending.controlRequestId] = nil
 
-  local parsed = P.parseApprovalDecision(decision, reason)
-  local payload
-  if parsed.approved then
-    local updatedInput = {}
-    for k, v in pairs(pending.toolInput) do
-      updatedInput[k] = v
-    end
-    payload = {
-      behavior = "allow",
-      updatedInput = updatedInput,
-    }
-    if parsed.scope == "always" and pending.permissionSuggestions then
-      payload.updatedPermissions = pending.permissionSuggestions
-    end
-  else
-    payload = {
-      behavior = "deny",
-      message = parsed.message,
-    }
-  end
-
-  self.transport:replyControlSuccess(requestId, payload)
+  self.transport:replyControlSuccess(pending.controlRequestId, payload, 10000)
 end
 
 function ClaudeSession:hasBackgroundJob()
@@ -1146,16 +1204,17 @@ end
 function ClaudeSession:close()
   self.closed = true
   self:_stopWatcher()
-  self.pendingApprovals = {}
+  self:_clearPendingApprovals()
   if self.activeTurn and not self.activeTurn.settled then
     local turn = self.activeTurn
     if turn.cancelling then
-      self:_cancelActiveTurn(turn)
+      self:_cancelActiveTurn(turn, nil, false)
     else
       self:_failActiveTurn(turn, {
         errorMessage = "claudecode: session " .. tostring(self.sessionId) .. " closed",
         failureReason = "connection_lost",
         reconcile = true,
+        rawEnvelope = false,
       })
     end
   end
