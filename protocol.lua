@@ -6,7 +6,8 @@ local values = require "values"
 
 local protocol = {}
 
-protocol.MAX_JSONL_BYTES = 1024 * 1024
+local MAX_JSONL_BYTES <const> = 1024 * 1024
+protocol.MAX_JSONL_BYTES = MAX_JSONL_BYTES
 protocol.MINIMUM_VERSION = { 2, 1, 239 }
 
 local RESULT_REQUIRED = {
@@ -234,23 +235,13 @@ function protocol.check_version(workspace, env, timeout_ms)
 		exit_done = true
 		wake()
 	end)
-	local timed_out = false
 	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	local handle = bcn.timeout(budget, function()
-		if waiting then
-			timed_out = true
-			waiting = false
-			pcall(proc.kill, proc)
-			bcn.wakeup(co)
-		end
-	end)
 	if not (out_done and err_done and exit_done) then
 		waiting = true
-		bcn.wait(co)
+		bcn.sleep(budget, co)
 		waiting = false
 	end
-	handle.cancel()
-	if timed_out then
+	if not (out_done and err_done and exit_done) then
 		pcall(proc.kill, proc)
 		error(errors.timeout("claude --version timed out"), 0)
 	end

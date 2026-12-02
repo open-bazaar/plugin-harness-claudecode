@@ -9,7 +9,7 @@ local values = require "values"
 local client_mod = {}
 
 local EMPTY = values.EMPTY
-local STDERR_TAIL_LIMIT = 64
+local STDERR_TAIL_LIMIT <const> = 64
 
 local PROVIDER_CYCLE_TRANSITIONS = {
 	IDLE = {
@@ -307,28 +307,30 @@ function Client:fail(err)
 	self:publish_failure(err)
 end
 
+local function write_line_locked(self, data)
+	if self.fatal_error ~= nil then
+		error(self.fatal_error, 0)
+	end
+	if self.closed or self.exited then
+		error(errors.not_running(), 0)
+	end
+	local ok = pcall(self.proc.write, self.proc, data .. "\n")
+	if ok then
+		if self.source ~= nil then
+			self.source:publish(data, "sent")
+		end
+		return
+	end
+	error(errors.exited(self.exit_code, self.stderr_tail, self.result_error_tail), 0)
+end
+
 function Client:send(envelope)
 	protocol.validate_envelope(envelope)
 	local data = bcn.json.encode(envelope)
 	if #data + 1 > protocol.MAX_JSONL_BYTES then
 		error(errors.protocol("outgoing JSONL item exceeds 1 MiB"), 0)
 	end
-	return self.write_queue(function()
-		if self.fatal_error ~= nil then
-			error(self.fatal_error, 0)
-		end
-		if self.closed or self.exited then
-			error(errors.not_running(), 0)
-		end
-		local ok = pcall(self.proc.write, self.proc, data .. "\n")
-		if ok then
-			if self.source ~= nil then
-				self.source:publish(data, "sent")
-			end
-			return
-		end
-		error(errors.exited(self.exit_code, self.stderr_tail, self.result_error_tail), 0)
-	end)
+	return self.write_queue(write_line_locked, self, data)
 end
 
 function Client:initialize(timeout_ms)
@@ -364,22 +366,13 @@ function Client:control(request, timeout_ms)
 	if not waiter.done then
 		local budget = values.clamp_timeout_ms(timeout_ms, self.timeout_ms)
 		waiter.waiting = true
-		local handle = bcn.timeout(budget, function()
-			if not waiter.done then
-				waiter.done = true
-				waiter.ok = false
-				waiter.err = errors.timeout("Claude control request timed out: " .. subtype)
-				if waiter.waiting then
-					waiter.waiting = false
-					bcn.wakeup(waiter.co)
-				end
-			end
-		end)
-		if waiter.waiting and not waiter.done then
-			bcn.wait(waiter.co)
-		end
+		bcn.sleep(budget, waiter.co)
 		waiter.waiting = false
-		handle.cancel()
+		if not waiter.done then
+			waiter.done = true
+			waiter.ok = false
+			waiter.err = errors.timeout("Claude control request timed out: " .. subtype)
+		end
 	end
 	if self.pending[request_id] == waiter then
 		self.pending[request_id] = nil
@@ -388,6 +381,24 @@ function Client:control(request, timeout_ms)
 		error(waiter.err, 0)
 	end
 	return protocol.parse_control_response(waiter.value)
+end
+
+local function open_turn_locked(self, inbox, text)
+	if self.turn_inbox ~= nil then
+		error("Claude client already has a foreground turn", 0)
+	end
+	inbox.minimum_sequence = self.message_sequence + 1
+	self.turn_inbox = inbox
+	inbox.adopted_provider_wake = self.provider_cycle:foreground_opened()
+	local message_id = bcn.uuid.v7()
+	inbox.pending_human_messages[message_id] = true
+	inbox.pending_count = inbox.pending_count + 1
+	local send_ok, send_err = pcall(self.send, self, user_envelope(text, message_id))
+	if not send_ok then
+		inbox.pending_human_messages[message_id] = nil
+		inbox.pending_count = inbox.pending_count - 1
+		error(send_err, 0)
+	end
 end
 
 function Client:open_turn(text)
@@ -400,55 +411,78 @@ function Client:open_turn(text)
 		result = nil,
 		queue = new_event_queue(),
 	}
-	local ok, err = pcall(self.route_queue, function()
-		if self.turn_inbox ~= nil then
-			error("Claude client already has a foreground turn", 0)
-		end
-		inbox.minimum_sequence = self.message_sequence + 1
-		self.turn_inbox = inbox
-		inbox.adopted_provider_wake = self.provider_cycle:foreground_opened()
-		local message_id = bcn.uuid.v7()
-		inbox.pending_human_messages[message_id] = true
-		inbox.pending_count = inbox.pending_count + 1
-		local send_ok, send_err = pcall(self.send, self, user_envelope(text, message_id))
-		if not send_ok then
-			inbox.pending_human_messages[message_id] = nil
-			inbox.pending_count = inbox.pending_count - 1
-			error(send_err, 0)
-		end
-	end)
+	local ok, err = pcall(self.route_queue, open_turn_locked, self, inbox, text)
 	if not ok then
 		return inbox, err
 	end
 	return inbox, nil
 end
 
+local function close_turn_locked(self, inbox)
+	if self.turn_inbox == inbox then
+		self.turn_inbox = nil
+		self.provider_cycle:foreground_closed()
+	end
+end
+
 function Client:close_turn(inbox)
-	self.route_queue(function()
-		if self.turn_inbox == inbox then
-			self.turn_inbox = nil
-			self.provider_cycle:foreground_closed()
-		end
-	end)
+	self.route_queue(close_turn_locked, self, inbox)
+end
+
+local function send_user_message_locked(self, text)
+	local inbox = self.turn_inbox
+	if inbox == nil or not inbox.accepting_input then
+		return false
+	end
+	local message_id = bcn.uuid.v7()
+	inbox.pending_human_messages[message_id] = true
+	inbox.pending_count = inbox.pending_count + 1
+	local send_ok, send_err = pcall(self.send, self, user_envelope(text, message_id))
+	if not send_ok then
+		inbox.pending_human_messages[message_id] = nil
+		inbox.pending_count = inbox.pending_count - 1
+		error(send_err, 0)
+	end
+	return true
 end
 
 function Client:send_user_message(text)
-	return self.route_queue(function()
-		local inbox = self.turn_inbox
-		if inbox == nil or not inbox.accepting_input then
-			return false
+	return self.route_queue(send_user_message_locked, self, text)
+end
+
+local function route_business_message_locked(self, envelope, sequence)
+	local origin = origin_kind(envelope)
+	if envelope.type == "system" and values.opt(envelope.subtype) == "task_notification" then
+		self.provider_cycle:provider_wake_started()
+	elseif envelope.type == "user" and origin ~= nil and origin ~= "human" then
+		self.provider_cycle:provider_wake_started()
+	end
+	local inbox = self.turn_inbox
+	if inbox ~= nil and self.provider_cycle:provider_wake_adopted() then
+		inbox.adopted_provider_wake = true
+	end
+	if inbox ~= nil and sequence >= inbox.minimum_sequence then
+		if envelope.type == "result" and (origin == nil or origin == "human" or inbox.adopted_provider_wake) then
+			inbox.result = envelope
+		else
+			if envelope.type == "command_lifecycle" and SETTLED_LIFECYCLE[values.opt(envelope.state)] then
+				local cmd_uuid = values.opt(envelope.command_uuid)
+				if cmd_uuid ~= nil and inbox.pending_human_messages[cmd_uuid] then
+					inbox.pending_human_messages[cmd_uuid] = nil
+					inbox.pending_count = inbox.pending_count - 1
+				end
+			end
+			inbox.queue:push(envelope)
 		end
-		local message_id = bcn.uuid.v7()
-		inbox.pending_human_messages[message_id] = true
-		inbox.pending_count = inbox.pending_count + 1
-		local send_ok, send_err = pcall(self.send, self, user_envelope(text, message_id))
-		if not send_ok then
-			inbox.pending_human_messages[message_id] = nil
-			inbox.pending_count = inbox.pending_count - 1
-			error(send_err, 0)
+		if inbox.result ~= nil and inbox.pending_count <= 0 then
+			inbox.accepting_input = false
+			inbox.queue:push(inbox.result)
+			inbox.result = nil
 		end
-		return true
-	end)
+	end
+	if envelope.type == "result" and origin ~= nil and origin ~= "human" then
+		self.provider_cycle:provider_wake_finished()
+	end
 end
 
 function Client:handle_control_request(envelope, state)
@@ -504,40 +538,7 @@ function Client:handle_control_request(envelope, state)
 end
 
 function Client:route_business_message(envelope, sequence)
-	self.route_queue(function()
-		local origin = origin_kind(envelope)
-		if envelope.type == "system" and values.opt(envelope.subtype) == "task_notification" then
-			self.provider_cycle:provider_wake_started()
-		elseif envelope.type == "user" and origin ~= nil and origin ~= "human" then
-			self.provider_cycle:provider_wake_started()
-		end
-		local inbox = self.turn_inbox
-		if inbox ~= nil and self.provider_cycle:provider_wake_adopted() then
-			inbox.adopted_provider_wake = true
-		end
-		if inbox ~= nil and sequence >= inbox.minimum_sequence then
-			if envelope.type == "result" and (origin == nil or origin == "human" or inbox.adopted_provider_wake) then
-				inbox.result = envelope
-			else
-				if envelope.type == "command_lifecycle" and SETTLED_LIFECYCLE[values.opt(envelope.state)] then
-					local cmd_uuid = values.opt(envelope.command_uuid)
-					if cmd_uuid ~= nil and inbox.pending_human_messages[cmd_uuid] then
-						inbox.pending_human_messages[cmd_uuid] = nil
-						inbox.pending_count = inbox.pending_count - 1
-					end
-				end
-				inbox.queue:push(envelope)
-			end
-			if inbox.result ~= nil and inbox.pending_count <= 0 then
-				inbox.accepting_input = false
-				inbox.queue:push(inbox.result)
-				inbox.result = nil
-			end
-		end
-		if envelope.type == "result" and origin ~= nil and origin ~= "human" then
-			self.provider_cycle:provider_wake_finished()
-		end
-	end)
+	self.route_queue(route_business_message_locked, self, envelope, sequence)
 end
 
 function Client:read_loop()
@@ -553,14 +554,18 @@ function Client:read_loop()
 			local envelope = protocol.decode_stdout_line(line)
 			if envelope ~= nil then
 				if envelope.type == "result" then
-					self.result_error_tail = {}
+					local tail = self.result_error_tail
+					for i = #tail, 1, -1 do
+						tail[i] = nil
+					end
 					local errs = values.opt(envelope.errors)
 					if values.is_table(errs) then
-						for _, item in ipairs(errs) do
+						for i = 1, #errs do
+							local item = errs[i]
 							if values.is_string(item) then
 								local trimmed = values.strip(item)
 								if trimmed ~= "" then
-									append_tail(self.result_error_tail, trimmed, STDERR_TAIL_LIMIT)
+									append_tail(tail, trimmed, STDERR_TAIL_LIMIT)
 								end
 							end
 						end
@@ -650,8 +655,8 @@ function Client:watch_loop()
 	if not ok then
 		code = -1
 	end
+	local co = coroutine.running()
 	while not (self.reader_done and self.errors_done) do
-		local co = coroutine.running()
 		self.io_waiters[#self.io_waiters + 1] = co
 		bcn.wait(co)
 	end
@@ -683,19 +688,13 @@ function Client:wait_exit(timeout_ms)
 	if budget <= 0 then
 		return self.exited
 	end
-	local state = { co = coroutine.running(), waiting = true }
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
 	self.exit_waiters[#self.exit_waiters + 1] = state
-	local handle = bcn.timeout(budget, function()
-		if state.waiting then
-			state.waiting = false
-			bcn.wakeup(state.co)
-		end
-	end)
-	if state.waiting and not self.exited then
-		bcn.wait(state.co)
+	if not self.exited then
+		bcn.sleep(budget, co)
 	end
 	state.waiting = false
-	handle.cancel()
 	return self.exited
 end
 
@@ -763,25 +762,17 @@ function Client:close(timeout_ms)
 			if self.close_done then
 				return true
 			end
-			local state = { co = coroutine.running(), waiting = true }
+			local co = coroutine.running()
+			local state = { co = co, waiting = true }
 			self.close_waiters[#self.close_waiters + 1] = state
-			local handle = nil
-			if wait_ms ~= nil then
-				local wait_budget = values.clamp_timeout_ms(wait_ms, 0)
-				handle = bcn.timeout(wait_budget, function()
-					if state.waiting then
-						state.waiting = false
-						bcn.wakeup(state.co)
-					end
-				end)
-			end
-			if state.waiting and not self.close_done then
-				bcn.wait(state.co)
+			if not self.close_done then
+				if wait_ms ~= nil then
+					bcn.sleep(values.clamp_timeout_ms(wait_ms, 0), co)
+				else
+					bcn.wait(co)
+				end
 			end
 			state.waiting = false
-			if handle ~= nil then
-				handle.cancel()
-			end
 			return self.close_done
 		end,
 	}

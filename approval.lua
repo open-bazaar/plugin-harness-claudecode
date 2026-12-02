@@ -5,7 +5,7 @@ local values = require "values"
 
 local approval = {}
 
-local MAX_APPROVAL_DETAIL = 4000
+local MAX_APPROVAL_DETAIL <const> = 4000
 local REASON_FIELDS = { "description", "title", "display_name", "decision_reason" }
 
 local function build_details(req, tool_input)

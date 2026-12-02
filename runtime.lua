@@ -12,9 +12,9 @@ local values = require "values"
 local runtime_mod = {}
 
 local EMPTY = values.EMPTY
-local UNUSABLE_CONNECTION_STOP_MS = 10000
-local WATCH_POLL_MS = 400
-local WEEK_MINUTES = 7 * 24 * 60
+local UNUSABLE_CONNECTION_STOP_MS <const> = 10000
+local WATCH_POLL_MS <const> = 400
+local WEEK_MINUTES <const> = 7 * 24 * 60
 local WATCH_CANDIDATES = {
 	"AGENTS.md",
 	"CLAUDE.md",

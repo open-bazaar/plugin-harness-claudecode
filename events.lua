@@ -32,6 +32,12 @@ local RESULT_OPTIONAL_METADATA = {
 	"origin",
 }
 
+local RESULT_INT_FIELDS = {
+	"duration_ms",
+	"duration_api_ms",
+	"num_turns",
+}
+
 local TURN_USAGE_KEYS = {
 	{ field = "input_tokens", key = "input_tokens" },
 	{ field = "cached_input_tokens", key = "cache_read_input_tokens" },
@@ -204,16 +210,26 @@ local function token_usage(usage)
 	return counts
 end
 
+local function accumulate_counts(totals, src, spec)
+	for i = 1, #spec do
+		local entry = spec[i]
+		local val = values.opt(src[entry.key])
+		if val ~= nil then
+			if not values.is_int(val) then
+				error(errors.protocol("Claude result usage " .. entry.key .. " must be an integer"), 0)
+			end
+			totals[entry.field] = (totals[entry.field] or 0) + val
+		end
+	end
+end
+
 local function session_usage(model_usage)
 	local totals = {}
 	for _, entry in pairs(model_usage) do
 		if not values.is_table(entry) or values.is_array(entry) then
 			error(errors.protocol("Claude result modelUsage entries must be objects"), 0)
 		end
-		local counts = read_counts(entry, MODEL_USAGE_KEYS)
-		for name, count in pairs(counts) do
-			totals[name] = (totals[name] or 0) + count
-		end
+		accumulate_counts(totals, entry, MODEL_USAGE_KEYS)
 	end
 	totals.total_tokens = sum_counts(totals)
 	return totals
@@ -281,9 +297,11 @@ function events.new_stream(opts)
 		closed_callback_called = false,
 		pending = {},
 		pending_head = 1,
+		pending_tail = 0,
 		calls = {}, -- call_id -> { name, input, started_ns }
 		block_stream_ids = {}, -- index -> block_id
 		raw = EMPTY,
+		raw_clean = nil,
 		wait_state = {},
 		is_stopped = function()
 			return stream.closed or stream.terminal_emitted
@@ -294,18 +312,22 @@ end
 
 function TurnEventStream:push_pending(item)
 	if item ~= nil then
-		self.pending[#self.pending + 1] = item
+		local tail = self.pending_tail + 1
+		self.pending_tail = tail
+		self.pending[tail] = item
 	end
 end
 
 function TurnEventStream:pop_pending()
-	if self.pending_head <= #self.pending then
-		local item = self.pending[self.pending_head]
-		self.pending[self.pending_head] = nil
-		self.pending_head = self.pending_head + 1
-		if self.pending_head > #self.pending then
-			self.pending = {}
+	local head = self.pending_head
+	if head <= self.pending_tail then
+		local item = self.pending[head]
+		self.pending[head] = nil
+		if head == self.pending_tail then
 			self.pending_head = 1
+			self.pending_tail = 0
+		else
+			self.pending_head = head + 1
 		end
 		return item
 	end
@@ -314,6 +336,11 @@ end
 
 function TurnEventStream:output_event(payload)
 	local raw = self.raw or EMPTY
+	local raw_clean = self.raw_clean
+	if raw_clean == nil then
+		raw_clean = values.strip_nulls(raw)
+		self.raw_clean = raw_clean
+	end
 	local kind = values.opt(raw.type)
 	local subtype = values.opt(raw.subtype)
 	local provider_event = nil
@@ -330,7 +357,7 @@ function TurnEventStream:output_event(payload)
 		provider_event = provider_event,
 		provider_session_id = self.provider_thread_id,
 		occurred_at_ms = bcn.now(),
-		raw = values.strip_nulls(raw),
+		raw = raw_clean,
 	}
 end
 
@@ -340,19 +367,19 @@ function TurnEventStream:runtime_event(event_name, state, error_kind, error_mess
 		payload = {
 			type = "started",
 			event_name = event_name,
-			metadata = metadata or {},
+			metadata = metadata or EMPTY,
 		}
 	elseif state == "completed" then
 		payload = {
 			type = "completed",
 			event_name = event_name,
-			metadata = metadata or {},
+			metadata = metadata or EMPTY,
 		}
 	elseif state == "cancelled" then
 		payload = {
 			type = "cancelled",
 			event_name = event_name,
-			metadata = metadata or {},
+			metadata = metadata or EMPTY,
 		}
 	else
 		local reason
@@ -372,7 +399,7 @@ function TurnEventStream:runtime_event(event_name, state, error_kind, error_mess
 				needs_reconciliation = (state == "unknown"),
 				code = error_kind,
 			},
-			metadata = metadata or {},
+			metadata = metadata or EMPTY,
 		}
 	end
 	return self:output_event(payload)
@@ -390,8 +417,12 @@ end
 
 function TurnEventStream:terminal_event(state, event_name, error_kind, error_message, metadata)
 	self.terminal_emitted = true
-	self.calls = {}
-	self.block_stream_ids = {}
+	for k in pairs(self.calls) do
+		self.calls[k] = nil
+	end
+	for k in pairs(self.block_stream_ids) do
+		self.block_stream_ids[k] = nil
+	end
 	local ev = self:runtime_event(event_name, state, error_kind, error_message, metadata)
 	self:call_closed()
 	return ev
@@ -634,7 +665,8 @@ function TurnEventStream:map_result(message)
 	if not values.is_string(values.opt(message.subtype)) or not values.is_bool(values.opt(message.is_error)) then
 		error(errors.protocol("Claude result fields are invalid"), 0)
 	end
-	for _, field_name in ipairs({ "duration_ms", "duration_api_ms", "num_turns" }) do
+	for i = 1, #RESULT_INT_FIELDS do
+		local field_name = RESULT_INT_FIELDS[i]
 		if not values.is_int(values.opt(message[field_name])) then
 			error(errors.protocol("Claude result " .. field_name .. " is invalid"), 0)
 		end
@@ -659,7 +691,7 @@ function TurnEventStream:map_result(message)
 	if usage ~= nil or model_usage ~= nil or cost ~= nil then
 		self:push_pending(self:output_event({
 			type = "usage.updated",
-			total = model_usage ~= nil and session_usage(model_usage) or {},
+			total = model_usage ~= nil and session_usage(model_usage) or EMPTY,
 			last = usage ~= nil and token_usage(usage) or nil,
 			cost_usd = cost ~= nil and (cost + 0.0) or nil,
 		}))
@@ -730,7 +762,9 @@ function TurnEventStream:map_message(message)
 			"Claude conversation was reset"
 		))
 	else
-		bcn.log.debug("skipping unknown Claude envelope type: %s", tostring(kind))
+		if bcn.log.enabled("debug") then
+			bcn.log.debug("skipping unknown Claude envelope type: %s", tostring(kind))
+		end
 	end
 end
 
@@ -785,6 +819,7 @@ function TurnEventStream:next_event()
 			)
 		end
 		self.raw = item
+		self.raw_clean = nil
 		local ok, err = pcall(self.map_message, self, item)
 		if not ok then
 			if self.on_unusable ~= nil then
