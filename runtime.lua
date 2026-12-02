@@ -153,6 +153,12 @@ function ClaudeCodeHarness:start_watch(session_id, connection)
 				size = st.size,
 				modified_ms = st.modified_ms,
 			}
+		else
+			watched[#watched + 1] = {
+				path = path,
+				size = nil,
+				modified_ms = nil,
+			}
 		end
 	end
 	if #watched == 0 then
