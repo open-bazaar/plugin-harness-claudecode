@@ -231,7 +231,7 @@ function client_mod.start(opts)
 end
 
 function Client:is_running()
-	return not self.closed and not self.exited and self.fatal_error == nil
+	return not self.closed and not self.exited and not self.reader_done and self.exit_code == nil and self.fatal_error == nil
 end
 
 function Client:provider_wake_active()
@@ -311,7 +311,7 @@ local function write_line_locked(self, data)
 	if self.fatal_error ~= nil then
 		error(self.fatal_error, 0)
 	end
-	if self.closed or self.exited then
+	if self.closed or self.exited or self.reader_done or self.exit_code ~= nil then
 		error(errors.not_running(), 0)
 	end
 	local ok = pcall(self.proc.write, self.proc, data .. "\n")
@@ -655,12 +655,12 @@ function Client:watch_loop()
 	if not ok then
 		code = -1
 	end
+	self.exit_code = code
 	local co = coroutine.running()
 	while not (self.reader_done and self.errors_done) do
 		self.io_waiters[#self.io_waiters + 1] = co
 		bcn.wait(co)
 	end
-	self.exit_code = code
 	self.exited = true
 	if #self.exit_waiters > 0 then
 		local waiters = self.exit_waiters

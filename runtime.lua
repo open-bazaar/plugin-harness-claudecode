@@ -436,6 +436,16 @@ function ClaudeCodeHarness:start_turn(session, turn, stream_id, timeout_ms)
 	local inbox, initial_error = connection.client:open_turn(turn.input_text)
 	if initial_error ~= nil then
 		connection.client:clear_control_request_handler(handle_permission)
+		if errors.is(initial_error, "ClaudeProcessNotRunning") then
+			connection.client:close_turn(inbox)
+			if connection.active_turn_id == turn.id then
+				connection.active_turn_id = nil
+				if connection.source ~= nil then
+					connection.source.turn_id = nil
+				end
+			end
+			return { unavailable = true, message = errors.message(initial_error) }
+		end
 	end
 
 	local initial_error_state, initial_error_kind = "unknown", "provider_unknown"
