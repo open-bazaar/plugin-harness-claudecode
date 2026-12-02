@@ -308,11 +308,14 @@ function Client:fail(err)
 end
 
 local function write_line_locked(self, data)
-	if self.fatal_error ~= nil then
+	if self.fatal_error ~= nil and not errors.is(self.fatal_error, "ClaudeProcessExited") then
 		error(self.fatal_error, 0)
 	end
 	if self.closed or self.exited or self.reader_done or self.exit_code ~= nil then
 		error(errors.not_running(), 0)
+	end
+	if self.fatal_error ~= nil then
+		error(self.fatal_error, 0)
 	end
 	local ok = pcall(self.proc.write, self.proc, data .. "\n")
 	if ok then

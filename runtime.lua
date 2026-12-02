@@ -142,10 +142,26 @@ function ClaudeCodeHarness:stop_watch(connection)
 	end
 end
 
+local function resolve_watch_path(workspace, candidate)
+	if candidate:sub(1, 2) == "~/" then
+		return candidate
+	end
+	local ws_base = values.nonempty_string(workspace)
+	if ws_base == nil then
+		return candidate
+	end
+	local trimmed = ws_base:gsub("[/\\]+$", "")
+	if trimmed == "" then
+		return "/" .. candidate
+	end
+	return trimmed .. "/" .. candidate
+end
+
 function ClaudeCodeHarness:start_watch(session_id, connection)
+	local workspace = values.opt(connection.workspace)
 	local watched = {}
 	for i = 1, #WATCH_CANDIDATES do
-		local path = WATCH_CANDIDATES[i]
+		local path = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
 		local ok, st = pcall(fs.stat, path)
 		if ok and values.is_table(st) and not st.dir then
 			watched[#watched + 1] = {
