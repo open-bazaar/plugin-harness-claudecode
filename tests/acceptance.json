@@ -1,0 +1,31 @@
+{
+  "scenarios": [
+    "mcp-once",
+    "bcc",
+    "full-access",
+    "recovery",
+    "refresh",
+    "background"
+  ],
+  "full_access_scenarios": ["full-access", "background"],
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "api_key_option": "api_key",
+  "model_option": "model",
+  "inspect_mcp_tool": true,
+  "mcp_prompt_tool": "mcp__test__get_value",
+  "mcp_tool_name": "mcp__test__get_value",
+  "mcp_approval_action": "mcp__test__get_value",
+  "command_approval_action": "Bash",
+  "approval_call_id_field": "request_id",
+  "steer_input": "/cost",
+  "process_match": ["--session-id=", "--resume="],
+  "process_env_key": "CLAUDE_CONFIG_DIR",
+  "instruction_files": ["AGENTS.md", "CLAUDE.md"],
+  "refresh_file": "CLAUDE.md",
+  "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
+  "prepare_script": "tests/prepare-e2e.sh",
+  "verify_source_audit": true,
+  "verify_model_updated": "claudecode",
+  "command_detail_mode": "output_only",
+  "verify_mcp_detail": true
+}

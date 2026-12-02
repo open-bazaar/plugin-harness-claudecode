@@ -1,0 +1,8 @@
+{
+  "plugin.description": "Claude Code CLI as an agent's harness.",
+  "options.model.description": "The model this runtime starts its sessions with.",
+  "options.effort.description": "How much the model thinks before it answers; the choices depend on the model.",
+  "options.api_key.description": "An Anthropic API key for this runtime; api_key_env names an environment variable holding it instead.",
+  "options.bedrock_api_key.description": "An Amazon Bedrock API key; with it the runtime reaches the model through Bedrock. bedrock_api_key_env names an environment variable holding it instead.",
+  "options.bedrock_region.description": "The AWS region Bedrock is called in, such as us-east-1."
+}
