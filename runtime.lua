@@ -279,7 +279,9 @@ function ClaudeCodeHarness:open_connection(session_req, provider_thread_id, resu
 		timeout_ms = remaining(),
 		source = source,
 	})
-	local init_ok, init_err = pcall(client.initialize, client, remaining())
+	local init_ok, init_err = pcall(function()
+		return client:initialize(remaining())
+	end)
 	if not init_ok then
 		pcall(client.aclose, client, values.clamp_timeout_ms(timeout_ms, self.shutdown_timeout_ms))
 		error(init_err, 0)
