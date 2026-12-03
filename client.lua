@@ -703,7 +703,25 @@ function Client:force_kill()
 	end
 end
 
-function Client:close(timeout_ms)
+function Client:wait_close(wait_ms)
+	if self.close_done then
+		return true
+	end
+	local co = coroutine.running()
+	local state = { co = co, waiting = true }
+	self.close_waiters[#self.close_waiters + 1] = state
+	if not self.close_done then
+		if wait_ms ~= nil then
+			bcn.sleep(values.clamp_timeout_ms(wait_ms, 0), co)
+		else
+			bcn.wait(co)
+		end
+	end
+	state.waiting = false
+	return self.close_done
+end
+
+function Client:close(timeout_ms, wait)
 	self.closed = true
 	self.control_request_handler = nil
 	for _, state in pairs(self.inflight_requests) do
@@ -748,36 +766,10 @@ function Client:close(timeout_ms)
 			end
 		end)
 	end
-	return {
-		done = function()
-			return self.close_done
-		end,
-		force = function()
-			self:force_kill()
-		end,
-		wait = function(wait_ms)
-			if self.close_done then
-				return true
-			end
-			local co = coroutine.running()
-			local state = { co = co, waiting = true }
-			self.close_waiters[#self.close_waiters + 1] = state
-			if not self.close_done then
-				if wait_ms ~= nil then
-					bcn.sleep(values.clamp_timeout_ms(wait_ms, 0), co)
-				else
-					bcn.wait(co)
-				end
-			end
-			state.waiting = false
-			return self.close_done
-		end,
-	}
-end
-
-function Client:aclose(timeout_ms)
-	local task = self:close(timeout_ms)
-	task.wait(timeout_ms)
+	if wait ~= false then
+		return self:wait_close(timeout_ms)
+	end
+	return self.close_done
 end
 
 return client_mod

@@ -144,7 +144,7 @@ function inspection.inspect(workspace, timeout_ms)
 		}
 	end)
 	if client ~= nil then
-		pcall(client.aclose, client, 5000)
+		pcall(client.close, client, 5000)
 	end
 	if ok then
 		return result

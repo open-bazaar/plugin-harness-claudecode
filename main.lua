@@ -29,7 +29,7 @@ end
 local quit = bcn.quit
 bcn.quit = function()
 	if harness ~= nil then
-		pcall(harness.aclose, harness)
+		pcall(harness.close, harness)
 		harness = nil
 	end
 	quit()
@@ -38,7 +38,7 @@ end
 bcn.start {
 	start = guard(function(input, options)
 		if harness ~= nil then
-			pcall(harness.aclose, harness)
+			pcall(harness.close, harness)
 		end
 		harness = runtime_mod.new(input, options)
 		return { quota = true }

@@ -107,7 +107,7 @@ function runtime_mod.new(input, options)
 		bedrock_region = values.nonempty_string(values.opt(options.bedrock_region)),
 		sessions = {}, -- session_id -> SessionInput
 		connections = {}, -- session_id -> connection
-		closing = {}, -- list of close handles
+		closing = {}, -- list of closing clients
 		stopping = false,
 	}, ClaudeCodeHarness)
 end
@@ -189,26 +189,26 @@ function ClaudeCodeHarness:close_connection(connection, timeout_ms)
 		return nil
 	end
 	self:stop_watch(connection)
-	if connection.close_task ~= nil then
-		return connection.close_task
-	end
-	if connection.client == nil then
+	local client = connection.client
+	if client == nil then
 		return nil
 	end
-	local task = connection.client:close(timeout_ms)
-	connection.close_task = task
-	self.closing[#self.closing + 1] = task
-	return task
+	if not connection.closing then
+		connection.closing = true
+		client:close(timeout_ms, false)
+		self.closing[#self.closing + 1] = client
+	end
+	return client
 end
 
 function ClaudeCodeHarness:prune_closing()
 	local closing = self.closing
 	local write = 1
 	for i = 1, #closing do
-		local task = closing[i]
-		if not task.done() then
+		local client = closing[i]
+		if not client.close_done then
 			if write ~= i then
-				closing[write] = task
+				closing[write] = client
 			end
 			write = write + 1
 		end
@@ -274,7 +274,7 @@ function ClaudeCodeHarness:open_connection(session_req, provider_thread_id, resu
 		return client:initialize(remaining())
 	end)
 	if not init_ok then
-		pcall(client.aclose, client, values.clamp_timeout_ms(timeout_ms, self.shutdown_timeout_ms))
+		pcall(client.close, client, values.clamp_timeout_ms(timeout_ms, self.shutdown_timeout_ms))
 		error(init_err, 0)
 	end
 	local connection = {
@@ -289,7 +289,7 @@ function ClaudeCodeHarness:open_connection(session_req, provider_thread_id, resu
 		active_background_count = 0,
 		watch_stopped = false,
 		watcher = nil,
-		close_task = nil,
+		closing = false,
 	}
 	client:set_message_observer(function(message)
 		if values.opt(message.type) == "conversation_reset"
@@ -315,9 +315,9 @@ function ClaudeCodeHarness:start_session(request, timeout_ms)
 	local previous = self.connections[request.id]
 	self.connections[request.id] = nil
 	if previous ~= nil then
-		local task = self:close_connection(previous, budget)
-		if task ~= nil then
-			task.wait(budget)
+		local client = self:close_connection(previous, budget)
+		if client ~= nil then
+			client:wait_close(budget)
 		end
 	end
 	self:prune_closing()
@@ -373,9 +373,9 @@ function ClaudeCodeHarness:reconcile_session(session, _turn, _stream_id, _has_ap
 	local previous = self.connections[session.id]
 	self.connections[session.id] = nil
 	if previous ~= nil then
-		local task = self:close_connection(previous, budget)
-		if task ~= nil then
-			task.wait(budget)
+		local client = self:close_connection(previous, budget)
+		if client ~= nil then
+			client:wait_close(budget)
 		end
 	end
 	self:prune_closing()
@@ -521,8 +521,8 @@ function ClaudeCodeHarness:stop_session(session, timeout_ms)
 			connection.active_stream.terminal_emitted = true
 			connection.active_stream:close()
 		end
-		local task = self:close_connection(connection, budget)
-		if task ~= nil and not task.wait(budget) then
+		local client = self:close_connection(connection, budget)
+		if client ~= nil and not client:wait_close(budget) then
 			bcn.log.warning("Claude Code session %s cleanup continues in the background", tostring(session.id))
 		end
 	end
@@ -561,7 +561,7 @@ function ClaudeCodeHarness:read_quota(timeout_ms)
 		return values.opt(result.response), bcn.now()
 	end)
 	if client ~= nil then
-		pcall(client.aclose, client, self.shutdown_timeout_ms)
+		pcall(client.close, client, self.shutdown_timeout_ms)
 	end
 	if not ok or not values.is_table(usage) then
 		return nil
@@ -600,7 +600,7 @@ function ClaudeCodeHarness:read_quota(timeout_ms)
 	}
 end
 
-function ClaudeCodeHarness:aclose()
+function ClaudeCodeHarness:close()
 	if self.stopping then
 		return
 	end
@@ -620,15 +620,15 @@ function ClaudeCodeHarness:aclose()
 	end
 	local deadline = bcn.monotonic_ms() + self.shutdown_timeout_ms
 	for i = 1, #self.closing do
-		local task = self.closing[i]
+		local client = self.closing[i]
 		local remaining = deadline - bcn.monotonic_ms()
-		if remaining <= 0 or not task.wait(remaining) then
+		if remaining <= 0 or not client:wait_close(remaining) then
 			bcn.log.warning("Forcing Claude Code cleanup at the node shutdown deadline")
 			for j = 1, #self.closing do
-				self.closing[j].force()
+				self.closing[j]:force_kill()
 			end
 			for j = 1, #self.closing do
-				self.closing[j].wait(500)
+				self.closing[j]:wait_close(500)
 			end
 			break
 		end
