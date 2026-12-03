@@ -1,0 +1,8 @@
+{
+  "plugin.description": "使用 Claude Code CLI 作为智能体运行时。",
+  "options.model.description": "这个运行时开会话时用的模型。",
+  "options.effort.description": "模型作答前思考的程度，可选的强度取决于模型。",
+  "options.api_key.description": "这个运行时使用的 Anthropic API Key；也可用 api_key_env 指定存放密钥的环境变量名。",
+  "options.bedrock_api_key.description": "Amazon Bedrock 的 API Key，填写后经 Bedrock 调用模型；也可用 bedrock_api_key_env 指定存放密钥的环境变量名。",
+  "options.bedrock_region.description": "调用 Bedrock 的 AWS 区域，例如 us-east-1。"
+}
