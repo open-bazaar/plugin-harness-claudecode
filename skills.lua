@@ -5,15 +5,18 @@ local values = require "values"
 local skills = {}
 
 local function strip_source_tag(description)
-	local s = description:find("%s*%(project%)%s*$")
-	if s ~= nil then
-		return description:sub(1, s - 1), "workspace"
+	-- Prepend a non-space sentinel so bcn.text.trim trims only trailing Unicode whitespace.
+	local trimmed = bcn.text.trim("x" .. description)
+	local tag_len, source
+	if #trimmed >= 10 and trimmed:sub(-9) == "(project)" then
+		tag_len, source = 9, "workspace"
+	elseif #trimmed >= 7 and trimmed:sub(-6) == "(user)" then
+		tag_len, source = 6, "personal"
+	else
+		return description, "system"
 	end
-	s = description:find("%s*%(user%)%s*$")
-	if s ~= nil then
-		return description:sub(1, s - 1), "personal"
-	end
-	return description, "system"
+	local cleaned = bcn.text.trim(trimmed:sub(1, #trimmed - tag_len))
+	return cleaned:sub(2), source
 end
 
 function skills.read(answer)

@@ -10,7 +10,7 @@ local MAX_JSONL_BYTES <const> = 1024 * 1024
 protocol.MAX_JSONL_BYTES = MAX_JSONL_BYTES
 protocol.MINIMUM_VERSION = { 2, 1, 239 }
 
-local RESULT_REQUIRED = {
+local RESULT_REQUIRED <const> = {
 	"subtype",
 	"duration_ms",
 	"duration_api_ms",
@@ -70,17 +70,20 @@ function protocol.validate_envelope(value)
 	return value
 end
 
-function protocol.parse_control_response(envelope)
-	local msg = protocol.validate_envelope(envelope)
-	if msg.type ~= "control_response" then
-		error(errors.protocol("expected a control response"), 0)
-	end
-	local response = msg.response
+function protocol.check_control_response(response)
 	if values.opt(response.subtype) == "error" then
 		local err_msg = values.opt(response.error)
 		error(errors.control(err_msg ~= nil and tostring(err_msg) or "Claude control request failed"), 0)
 	end
 	return response
+end
+
+function protocol.parse_control_response(envelope)
+	local msg = protocol.validate_envelope(envelope)
+	if msg.type ~= "control_response" then
+		error(errors.protocol("expected a control response"), 0)
+	end
+	return protocol.check_control_response(msg.response)
 end
 
 function protocol.decode_stdout_line(line)

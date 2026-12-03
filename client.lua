@@ -377,7 +377,7 @@ function Client:control(request, timeout_ms)
 	if not waiter.ok then
 		error(waiter.err, 0)
 	end
-	return protocol.parse_control_response(waiter.value)
+	return protocol.check_control_response(waiter.value)
 end
 
 local function open_turn_locked(self, inbox, text)
@@ -569,19 +569,17 @@ function Client:read_loop()
 					end
 				end
 				if envelope.type == "control_response" then
-					local resp = values.opt(envelope.response)
-					local request_id = values.is_table(resp) and values.opt(resp.request_id) or nil
-					if values.is_string(request_id) then
-						local waiter = self.pending[request_id]
-						self.pending[request_id] = nil
-						if waiter ~= nil and not waiter.done then
-							waiter.done = true
-							waiter.ok = true
-							waiter.value = envelope
-							if waiter.waiting then
-								waiter.waiting = false
-								bcn.wakeup(waiter.co)
-							end
+					local resp = envelope.response
+					local request_id = resp.request_id
+					local waiter = self.pending[request_id]
+					self.pending[request_id] = nil
+					if waiter ~= nil and not waiter.done then
+						waiter.done = true
+						waiter.ok = true
+						waiter.value = resp
+						if waiter.waiting then
+							waiter.waiting = false
+							bcn.wakeup(waiter.co)
 						end
 					end
 				elseif envelope.type == "control_request" then
