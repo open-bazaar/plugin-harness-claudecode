@@ -124,7 +124,7 @@ function ClaudeCodeHarness:environment(extra)
 	if self.bedrock_region ~= nil then
 		env.AWS_REGION = self.bedrock_region
 	end
-	local ver = (bcn.instance and bcn.instance.version) or "0.4.0-rc.1"
+	local ver = (bcn.instance and bcn.instance.version) or "0.5.0-alpha.1"
 	env.CLAUDE_AGENT_SDK_CLIENT_APP = "bazaar-contrib-claude-code/" .. tostring(ver)
 	return env
 end
