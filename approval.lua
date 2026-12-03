@@ -6,7 +6,7 @@ local values = require "values"
 local approval = {}
 
 local MAX_APPROVAL_DETAIL <const> = 4000
-local REASON_FIELDS = { "description", "title", "display_name", "decision_reason" }
+local REASON_FIELDS <const> = { "description", "title", "display_name", "decision_reason" }
 
 local function build_details(req, tool_input)
 	local reasons = {}
@@ -22,7 +22,7 @@ local function build_details(req, tool_input)
 		end
 	end
 	local encoded_ok, encoded_input = pcall(bcn.json.encode, tool_input)
-	if not encoded_ok or type(encoded_input) ~= "string" then
+	if not encoded_ok then
 		encoded_input = ""
 	end
 	local details = {}

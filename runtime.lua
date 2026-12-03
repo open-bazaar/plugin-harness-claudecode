@@ -1,4 +1,4 @@
--- Implement the public 0.4 Harness contract with session-owned Claude Code processes.
+-- Implement the public Harness contract with session-owned Claude Code processes.
 local bcn = require "bcn"
 local fs = require "bcn.fs"
 local approval = require "approval"
@@ -11,10 +11,10 @@ local values = require "values"
 
 local runtime_mod = {}
 
-local EMPTY = values.EMPTY
+local EMPTY <const> = values.EMPTY
 local UNUSABLE_CONNECTION_STOP_MS <const> = 10000
 local WEEK_MINUTES <const> = 7 * 24 * 60
-local WATCH_CANDIDATES = {
+local WATCH_CANDIDATES <const> = {
 	"AGENTS.md",
 	"CLAUDE.md",
 	"~/.claude/AGENTS.md",
@@ -154,7 +154,7 @@ end
 
 function ClaudeCodeHarness:start_watch(session_id, connection)
 	local workspace = values.opt(connection.workspace)
-	local paths = {}
+	local paths = table.create(#WATCH_CANDIDATES, 0)
 	for i = 1, #WATCH_CANDIDATES do
 		paths[i] = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
 	end
@@ -239,11 +239,7 @@ function ClaudeCodeHarness:open_connection(session_req, provider_thread_id, resu
 	end
 
 	local claude_version = protocol.check_version(session_req.workspace, env, remaining())
-	local instructions = {}
-	for _, item in ipairs(session_req.instructions or EMPTY) do
-		instructions[#instructions + 1] = tostring(item)
-	end
-	local prompt = table.concat(instructions, "\n\n")
+	local prompt = table.concat(session_req.instructions or EMPTY, "\n\n")
 	local settings = bcn.json.encode(sandbox_settings(session_req.sandbox_policy))
 	local permission_mode = session_req.sandbox_policy == "danger-full-access"
 		and "bypassPermissions"

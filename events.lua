@@ -1,4 +1,4 @@
--- Normalize one persistent Claude Code stream into provider-neutral 0.4 turn events.
+-- Normalize one persistent Claude Code stream into provider-neutral turn events.
 local bcn = require "bcn"
 local errors = require "errors"
 local protocol = require "protocol"
@@ -300,8 +300,7 @@ function events.new_stream(opts)
 		pending_tail = 0,
 		calls = {}, -- call_id -> { name, input, started_ns }
 		block_stream_ids = {}, -- index -> block_id
-		raw = EMPTY,
-		raw_clean = nil,
+		provider_event = nil,
 		wait_state = {},
 		is_stopped = function()
 			return stream.closed or stream.terminal_emitted
@@ -334,30 +333,29 @@ function TurnEventStream:pop_pending()
 	return nil
 end
 
-function TurnEventStream:output_event(payload)
-	local raw = self.raw or EMPTY
-	local raw_clean = self.raw_clean
-	if raw_clean == nil then
-		raw_clean = bcn.json.strip_nulls(raw)
-		self.raw_clean = raw_clean
+local function provider_event_name(raw)
+	if raw == nil then
+		return nil
 	end
 	local kind = values.opt(raw.type)
 	local subtype = values.opt(raw.subtype)
-	local provider_event = nil
 	if subtype ~= nil and subtype ~= "" then
-		provider_event = tostring(kind) .. "." .. tostring(subtype)
+		return tostring(kind) .. "." .. tostring(subtype)
 	elseif kind ~= nil and kind ~= "" then
-		provider_event = tostring(kind)
+		return tostring(kind)
 	end
+	return nil
+end
+
+function TurnEventStream:output_event(payload)
 	return {
 		session_id = self.session_id,
 		turn_id = self.turn_id,
 		payload = payload,
 		provider = "claudecode",
-		provider_event = provider_event,
+		provider_event = self.provider_event,
 		provider_session_id = self.provider_thread_id,
 		occurred_at_ms = bcn.now(),
-		raw = raw_clean,
 	}
 end
 
@@ -818,8 +816,7 @@ function TurnEventStream:next_event()
 				errors.message(err)
 			)
 		end
-		self.raw = item
-		self.raw_clean = nil
+		self.provider_event = provider_event_name(item)
 		local ok, err = pcall(self.map_message, self, item)
 		if not ok then
 			if self.on_unusable ~= nil then
