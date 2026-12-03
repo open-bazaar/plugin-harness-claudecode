@@ -90,15 +90,18 @@ function protocol.decode_stdout_line(line)
 	if #line + 1 > protocol.MAX_JSONL_BYTES then
 		error(errors.protocol("stdout JSONL item exceeds 1 MiB"), 0)
 	end
-	local text = values.strip(line)
-	if text == "" or text:byte(1) ~= 123 then -- '{'
-		return nil
+	local text = line
+	if #text < 2 or text:byte(1) ~= 123 or text:byte(#text) ~= 125 then
+		text = bcn.text.trim(text)
+		if text == "" or text:byte(1) ~= 123 then -- '{'
+			return nil
+		end
 	end
 	local ok, payload = pcall(bcn.json.decode, text)
 	if not ok then
 		error(errors.protocol("stdout contains invalid JSONL"), 0)
 	end
-	if not values.is_table(payload) or values.is_array(payload) then
+	if not values.is_table(payload) or bcn.json.is_array(payload) then
 		error(errors.protocol("stdout JSONL item must be an object"), 0)
 	end
 	return protocol.validate_envelope(payload)
@@ -183,72 +186,24 @@ function protocol.format_version(parts)
 end
 
 function protocol.check_version(workspace, env, timeout_ms)
-	local ok, proc = pcall(process.spawn, {
+	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
+	local ok, res = pcall(process.run, {
 		command = "claude",
 		args = { "--version" },
 		dir = workspace,
 		env = env or values.EMPTY,
+		timeout_ms = budget,
 	})
 	if not ok then
-		error(errors.unavailable(errors.message(proc), errors.io_code(proc)), 0)
-	end
-	local stdout_parts, stderr_parts = {}, {}
-	local out_done, err_done, exit_done = false, false, false
-	local exit_code = nil
-	local co = coroutine.running()
-	local waiting = false
-	local function wake()
-		if waiting and out_done and err_done and exit_done then
-			waiting = false
-			bcn.wakeup(co)
+		if errors.io_code(res) == "timeout" then
+			error(errors.timeout("claude --version timed out"), 0)
 		end
+		error(errors.unavailable(errors.message(res), errors.io_code(res)), 0)
 	end
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_line()
-				if line == nil then
-					break
-				end
-				stdout_parts[#stdout_parts + 1] = line
-			end
-		end)
-		out_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		pcall(function()
-			while true do
-				local line = proc:read_error_line()
-				if line == nil then
-					break
-				end
-				stderr_parts[#stderr_parts + 1] = line
-			end
-		end)
-		err_done = true
-		wake()
-	end)
-	bcn.fork(function()
-		local wok, code = pcall(proc.wait, proc)
-		exit_code = wok and code or -1
-		exit_done = true
-		wake()
-	end)
-	local budget = values.clamp_timeout_ms(timeout_ms, 60000)
-	if not (out_done and err_done and exit_done) then
-		waiting = true
-		bcn.sleep(budget, co)
-		waiting = false
-	end
-	if not (out_done and err_done and exit_done) then
-		pcall(proc.kill, proc)
-		error(errors.timeout("claude --version timed out"), 0)
-	end
-	local text = values.strip(table.concat(stdout_parts))
+	local text = bcn.text.trim(res.stdout or "")
 	local parsed = protocol.parse_version(text)
-	if exit_code ~= 0 or parsed == nil then
-		local stderr_text = values.strip(table.concat(stderr_parts))
+	if res.code ~= 0 or parsed == nil then
+		local stderr_text = bcn.text.trim(res.stderr or "")
 		local detail = stderr_text ~= "" and stderr_text or text
 		error(errors.protocol("cannot determine Claude Code version: " .. detail), 0)
 	end

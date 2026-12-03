@@ -13,7 +13,6 @@ local runtime_mod = {}
 
 local EMPTY = values.EMPTY
 local UNUSABLE_CONNECTION_STOP_MS <const> = 10000
-local WATCH_POLL_MS <const> = 400
 local WEEK_MINUTES <const> = 7 * 24 * 60
 local WATCH_CANDIDATES = {
 	"AGENTS.md",
@@ -46,7 +45,7 @@ local function observe_background(connection, message)
 		return
 	end
 	local tasks = values.opt(message.tasks)
-	if not values.is_table(tasks) or not values.is_array(tasks) then
+	if not values.is_table(tasks) or not bcn.json.is_array(tasks) then
 		return
 	end
 	local ids = {}
@@ -70,7 +69,7 @@ local function parse_quota_window(name, duration_minutes, win, out)
 		return
 	end
 	local util = values.opt(win.utilization)
-	if not values.is_number(util) or values.is_bool(util) then
+	if not values.is_number(util) then
 		return
 	end
 	local resets_at_ms = nil
@@ -135,10 +134,10 @@ function ClaudeCodeHarness:stop_watch(connection)
 		return
 	end
 	connection.watch_stopped = true
-	if connection.watch_co ~= nil then
-		local co = connection.watch_co
-		connection.watch_co = nil
-		bcn.wakeup(co)
+	local watcher = connection.watcher
+	connection.watcher = nil
+	if watcher ~= nil then
+		pcall(watcher.close, watcher)
 	end
 end
 
@@ -150,67 +149,37 @@ local function resolve_watch_path(workspace, candidate)
 	if ws_base == nil then
 		return candidate
 	end
-	local trimmed = ws_base:gsub("[/\\]+$", "")
-	if trimmed == "" then
-		return "/" .. candidate
-	end
-	return trimmed .. "/" .. candidate
+	return bcn.path.join(ws_base, candidate)
 end
 
 function ClaudeCodeHarness:start_watch(session_id, connection)
 	local workspace = values.opt(connection.workspace)
-	local watched = {}
+	local paths = {}
 	for i = 1, #WATCH_CANDIDATES do
-		local path = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
-		local ok, st = pcall(fs.stat, path)
-		if ok and values.is_table(st) and not st.dir then
-			watched[#watched + 1] = {
-				path = path,
-				size = st.size,
-				modified_ms = st.modified_ms,
-			}
-		else
-			watched[#watched + 1] = {
-				path = path,
-				size = nil,
-				modified_ms = nil,
-			}
-		end
+		paths[i] = resolve_watch_path(workspace, WATCH_CANDIDATES[i])
 	end
-	if #watched == 0 then
+	local ok, watcher = pcall(fs.watch, paths)
+	if not ok or watcher == nil then
 		return
 	end
-	connection.watched_files = watched
+	if connection.watch_stopped or self.stopping then
+		pcall(watcher.close, watcher)
+		return
+	end
+	connection.watcher = watcher
 	bcn.fork(function()
-		local co = coroutine.running()
-		connection.watch_co = co
 		while not connection.watch_stopped and not self.stopping do
-			bcn.sleep(WATCH_POLL_MS, co)
-			if connection.watch_stopped or self.stopping then
+			local next_ok, path, kind = pcall(watcher.next, watcher)
+			if not next_ok or path == nil then
 				break
 			end
-			local changed = false
-			for i = 1, #watched do
-				local entry = watched[i]
-				local ok, st = pcall(fs.stat, entry.path)
-				if not ok or not values.is_table(st) or st.dir then
-					if entry.size ~= nil or entry.modified_ms ~= nil then
-						entry.size = nil
-						entry.modified_ms = nil
-						changed = true
-					end
-				elseif st.size ~= entry.size or st.modified_ms ~= entry.modified_ms then
-					entry.size = st.size
-					entry.modified_ms = st.modified_ms
-					changed = true
-				end
-			end
-			if changed and not connection.watch_stopped and not self.stopping then
+			if kind ~= "error" and not connection.watch_stopped and not self.stopping then
 				bcn.send(self.agent_address, "harness_expire", session_id)
 			end
 		end
-		if connection.watch_co == co then
-			connection.watch_co = nil
+		pcall(watcher.close, watcher)
+		if connection.watcher == watcher then
+			connection.watcher = nil
 		end
 	end)
 end
@@ -233,14 +202,20 @@ function ClaudeCodeHarness:close_connection(connection, timeout_ms)
 end
 
 function ClaudeCodeHarness:prune_closing()
-	local active = {}
-	for i = 1, #self.closing do
-		local task = self.closing[i]
+	local closing = self.closing
+	local write = 1
+	for i = 1, #closing do
+		local task = closing[i]
 		if not task.done() then
-			active[#active + 1] = task
+			if write ~= i then
+				closing[write] = task
+			end
+			write = write + 1
 		end
 	end
-	self.closing = active
+	for i = write, #closing do
+		closing[i] = nil
+	end
 end
 
 function ClaudeCodeHarness:retire_connection(session_id, connection)
@@ -313,7 +288,7 @@ function ClaudeCodeHarness:open_connection(session_req, provider_thread_id, resu
 		active_background_task_ids = {},
 		active_background_count = 0,
 		watch_stopped = false,
-		watch_co = nil,
+		watcher = nil,
 		close_task = nil,
 	}
 	client:set_message_observer(function(message)
@@ -439,7 +414,7 @@ function ClaudeCodeHarness:start_turn(session, turn, stream_id, timeout_ms)
 	end
 	connection.active_turn_id = turn.id
 	if connection.source ~= nil then
-		connection.source.turn_id = turn.id
+		connection.source:set_turn_id(turn.id)
 	end
 
 	local function handle_permission(message)
@@ -457,7 +432,7 @@ function ClaudeCodeHarness:start_turn(session, turn, stream_id, timeout_ms)
 			if connection.active_turn_id == turn.id then
 				connection.active_turn_id = nil
 				if connection.source ~= nil then
-					connection.source.turn_id = nil
+					connection.source:set_turn_id(nil)
 				end
 			end
 			return { unavailable = true, message = errors.message(initial_error) }
@@ -488,7 +463,7 @@ function ClaudeCodeHarness:start_turn(session, turn, stream_id, timeout_ms)
 			if connection.active_turn_id == turn.id then
 				connection.active_turn_id = nil
 				if connection.source ~= nil then
-					connection.source.turn_id = nil
+					connection.source:set_turn_id(nil)
 				end
 				connection.active_stream = nil
 			end
@@ -605,7 +580,7 @@ function ClaudeCodeHarness:read_quota(timeout_ms)
 	parse_quota_window("Sonnet", WEEK_MINUTES, values.opt(limits.seven_day_sonnet), windows)
 	parse_quota_window("OAuth apps", WEEK_MINUTES, values.opt(limits.seven_day_oauth_apps), windows)
 	local scoped = values.opt(limits.model_scoped)
-	if values.is_table(scoped) and values.is_array(scoped) then
+	if values.is_table(scoped) and bcn.json.is_array(scoped) then
 		for i = 1, #scoped do
 			local model_win = scoped[i]
 			if values.is_table(model_win) then

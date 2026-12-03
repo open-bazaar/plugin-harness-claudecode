@@ -79,7 +79,7 @@ local function extract_result_text(output)
 	if values.is_string(v) then
 		return v
 	end
-	if values.is_table(v) and values.is_array(v) then
+	if values.is_table(v) and bcn.json.is_array(v) then
 		local parts = {}
 		for i = 1, #v do
 			local block = v[i]
@@ -162,15 +162,15 @@ local function build_detail(name, input, output, tool_use_result)
 			kind = "mcp",
 			server = server,
 			tool = tool,
-			arguments = values.strip_nulls(inp),
+			arguments = bcn.json.strip_nulls(inp),
 			result = text,
 		}
 	end
 	return {
 		kind = "other",
 		name = name,
-		input = values.strip_nulls(inp),
-		output = values.strip_nulls(output),
+		input = bcn.json.strip_nulls(inp),
+		output = bcn.json.strip_nulls(output),
 	}
 end
 
@@ -226,7 +226,7 @@ end
 local function session_usage(model_usage)
 	local totals = {}
 	for _, entry in pairs(model_usage) do
-		if not values.is_table(entry) or values.is_array(entry) then
+		if not values.is_table(entry) or bcn.json.is_array(entry) then
 			error(errors.protocol("Claude result modelUsage entries must be objects"), 0)
 		end
 		accumulate_counts(totals, entry, MODEL_USAGE_KEYS)
@@ -247,11 +247,11 @@ local function result_metadata(message)
 		local k = RESULT_OPTIONAL_METADATA[i]
 		local v = values.opt(message[k])
 		if v ~= nil then
-			metadata[k] = values.strip_nulls(v)
+			metadata[k] = bcn.json.strip_nulls(v)
 		end
 	end
 	local denials = values.opt(message.permission_denials)
-	if values.is_table(denials) and values.is_array(denials) then
+	if values.is_table(denials) and bcn.json.is_array(denials) then
 		metadata.permission_denial_count = #denials
 	end
 	return metadata
@@ -338,7 +338,7 @@ function TurnEventStream:output_event(payload)
 	local raw = self.raw or EMPTY
 	local raw_clean = self.raw_clean
 	if raw_clean == nil then
-		raw_clean = values.strip_nulls(raw)
+		raw_clean = bcn.json.strip_nulls(raw)
 		self.raw_clean = raw_clean
 	end
 	local kind = values.opt(raw.type)
@@ -488,7 +488,7 @@ function TurnEventStream:map_user(message)
 	local raw_message = values.opt(message.message)
 	local content = values.is_table(raw_message) and values.opt(raw_message.content) or nil
 	local emitted = false
-	if values.is_table(content) and values.is_array(content) then
+	if values.is_table(content) and bcn.json.is_array(content) then
 		for i = 1, #content do
 			local block = content[i]
 			if values.is_table(block) and values.opt(block.type) == "tool_result" then
@@ -631,7 +631,7 @@ function TurnEventStream:map_assistant(message)
 		error(errors.protocol("assistant envelope requires a message"), 0)
 	end
 	local content = values.opt(raw_message.content)
-	if not values.is_table(content) or not values.is_array(content) then
+	if not values.is_table(content) or not bcn.json.is_array(content) then
 		error(errors.protocol("assistant message content must be a list"), 0)
 	end
 	for i = 1, #content do
@@ -679,13 +679,13 @@ function TurnEventStream:map_result(message)
 	local usage = values.opt(message.usage)
 	local model_usage = values.opt(message.modelUsage)
 	local cost = values.opt(message.total_cost_usd)
-	if usage ~= nil and (not values.is_table(usage) or values.is_array(usage)) then
+	if usage ~= nil and (not values.is_table(usage) or bcn.json.is_array(usage)) then
 		error(errors.protocol("Claude result usage must be an object"), 0)
 	end
-	if model_usage ~= nil and (not values.is_table(model_usage) or values.is_array(model_usage)) then
+	if model_usage ~= nil and (not values.is_table(model_usage) or bcn.json.is_array(model_usage)) then
 		error(errors.protocol("Claude result modelUsage must be an object"), 0)
 	end
-	if cost ~= nil and (not values.is_number(cost) or values.is_bool(cost)) then
+	if cost ~= nil and not values.is_number(cost) then
 		error(errors.protocol("Claude result total_cost_usd must be numeric"), 0)
 	end
 	if usage ~= nil or model_usage ~= nil or cost ~= nil then

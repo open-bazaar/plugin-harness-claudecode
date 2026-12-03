@@ -9,21 +9,9 @@ local EVENT_NAMES = {
 	received = "harness.source.received",
 }
 
--- bcn.audit.publish encodes context and payload before returning, so these scratch
--- tables are refilled for every packet instead of allocating new ones.
-local scratch_ctx = {}
+-- bcn.audit.publish encodes context and payload before returning, so this scratch
+-- payload is refilled per packet instead of allocating a new table each time.
 local scratch_payload = { provider = "claudecode" }
-
-local function fill_ctx(base, turn_id)
-	for k in pairs(scratch_ctx) do
-		scratch_ctx[k] = nil
-	end
-	for k, v in pairs(base) do
-		scratch_ctx[k] = v
-	end
-	scratch_ctx.turn_id = turn_id
-	return scratch_ctx
-end
 
 local SourceAudit = {}
 SourceAudit.__index = SourceAudit
@@ -33,13 +21,15 @@ function source.new(context)
 		context = values.copy_shallow(context),
 		id = bcn.uuid.v7(),
 		sequence = 0,
-		turn_id = nil,
 		closed_emitted = false,
 	}, SourceAudit)
 end
 
+function SourceAudit:set_turn_id(turn_id)
+	self.context.turn_id = turn_id
+end
+
 function SourceAudit:stderr(data)
-	local ctx = fill_ctx(self.context, self.turn_id)
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = nil
@@ -47,7 +37,7 @@ function SourceAudit:stderr(data)
 	payload.data = data
 	payload.occurred_at_ms = nil
 	payload.monotonic_ns = nil
-	bcn.audit.publish("harness.source.stderr", ctx, payload)
+	bcn.audit.publish("harness.source.stderr", self.context, payload)
 	payload.data = nil
 end
 
@@ -55,7 +45,6 @@ function SourceAudit:publish(data, direction)
 	local occurred_at_ms = bcn.now()
 	local observed = bcn.monotonic_ns()
 	self.sequence = self.sequence + 1
-	local ctx = fill_ctx(self.context, self.turn_id)
 	local payload = scratch_payload
 	payload.source_id = self.id
 	payload.sequence = self.sequence
@@ -63,7 +52,7 @@ function SourceAudit:publish(data, direction)
 	payload.data = data
 	payload.occurred_at_ms = occurred_at_ms
 	payload.monotonic_ns = observed
-	bcn.audit.publish(EVENT_NAMES[direction], ctx, payload, occurred_at_ms)
+	bcn.audit.publish(EVENT_NAMES[direction], self.context, payload, occurred_at_ms)
 	payload.data = nil
 end
 
@@ -72,6 +61,7 @@ function SourceAudit:close(returncode)
 		return
 	end
 	self.closed_emitted = true
+	self.context.turn_id = nil
 	bcn.audit.publish("harness.source.closed", self.context, {
 		provider = "claudecode",
 		source_id = self.id,

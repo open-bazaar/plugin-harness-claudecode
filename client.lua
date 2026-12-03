@@ -202,7 +202,6 @@ function client_mod.start(opts)
 		provider_cycle = new_provider_cycle(),
 		message_observer = nil,
 		control_request_handler = nil,
-		request_counter = 0,
 		stderr_tail = {},
 		result_error_tail = {},
 		fatal_error = nil,
@@ -261,11 +260,6 @@ function Client:clear_control_request_handler(handler)
 	self.inflight_requests = {}
 end
 
-function Client:next_request_id()
-	self.request_counter = self.request_counter + 1
-	return "req_" .. tostring(self.request_counter) .. "_" .. bcn.random_token(6)
-end
-
 function Client:wake_io_waiters()
 	if self.reader_done and self.errors_done and #self.io_waiters > 0 then
 		local waiters = self.io_waiters
@@ -317,7 +311,7 @@ local function write_line_locked(self, data)
 	if self.fatal_error ~= nil then
 		error(self.fatal_error, 0)
 	end
-	local ok = pcall(self.proc.write, self.proc, data .. "\n")
+	local ok = pcall(self.proc.write_line, self.proc, data)
 	if ok then
 		if self.source ~= nil then
 			self.source:publish(data, "sent")
@@ -345,7 +339,7 @@ function Client:control(request, timeout_ms)
 	if subtype == nil then
 		error(errors.protocol("control request requires a subtype"), 0)
 	end
-	local request_id = self:next_request_id()
+	local request_id = bcn.uuid.v7()
 	local waiter = {
 		co = coroutine.running(),
 		waiting = false,
@@ -566,7 +560,7 @@ function Client:read_loop()
 						for i = 1, #errs do
 							local item = errs[i]
 							if values.is_string(item) then
-								local trimmed = values.strip(item)
+								local trimmed = bcn.text.trim(item)
 								if trimmed ~= "" then
 									append_tail(tail, trimmed, STDERR_TAIL_LIMIT)
 								end

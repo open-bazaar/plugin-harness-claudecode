@@ -33,7 +33,7 @@ local function read_models(response)
 				local name = values.opt(item.displayName)
 				local raw_efforts = values.opt(item.supportedEffortLevels)
 				local efforts = {}
-				if values.is_table(raw_efforts) and values.is_array(raw_efforts) then
+				if values.is_table(raw_efforts) and bcn.json.is_array(raw_efforts) then
 					for _, effort in ipairs(raw_efforts) do
 						if values.is_string(effort) then
 							efforts[#efforts + 1] = effort
@@ -76,7 +76,7 @@ local function read_mcp_servers(response)
 				local auth = status == "needs-auth" and "signed_out" or nil
 				local tools = {}
 				local raw_tools = values.opt(item.tools)
-				if values.is_table(raw_tools) and values.is_array(raw_tools) then
+				if values.is_table(raw_tools) and bcn.json.is_array(raw_tools) then
 					for _, tool in ipairs(raw_tools) do
 						if values.is_table(tool) and values.is_string(values.opt(tool.name)) then
 							local desc = values.opt(tool.description)
@@ -84,8 +84,8 @@ local function read_mcp_servers(response)
 							tools[#tools + 1] = {
 								name = tool.name,
 								description = values.is_string(desc) and desc or nil,
-								input_schema = (values.is_table(schema) and not values.is_array(schema))
-									and values.strip_nulls(schema) or nil,
+								input_schema = (values.is_table(schema) and not bcn.json.is_array(schema))
+									and bcn.json.strip_nulls(schema) or nil,
 							}
 						end
 					end

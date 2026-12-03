@@ -14,7 +14,7 @@ local function build_details(req, tool_input)
 	for i = 1, #REASON_FIELDS do
 		local val = values.opt(req[REASON_FIELDS[i]])
 		if values.is_string(val) then
-			local trimmed = values.strip(val)
+			local trimmed = bcn.text.trim(val)
 			if trimmed ~= "" and not seen[trimmed] then
 				seen[trimmed] = true
 				reasons[#reasons + 1] = trimmed
@@ -60,7 +60,7 @@ function approval.parse_request(message, session_id, turn_id)
 		error(errors.protocol("permission request requires a tool_name"), 0)
 	end
 	local tool_input = values.opt(req.input)
-	if not values.is_table(tool_input) or values.is_array(tool_input) then
+	if not values.is_table(tool_input) or bcn.json.is_array(tool_input) then
 		error(errors.protocol("permission request input must be an object"), 0)
 	end
 	return {
