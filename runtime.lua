@@ -505,7 +505,7 @@ end
 
 function ClaudeCodeHarness:has_background_job(session)
 	local connection = self.connections[session.id]
-	if connection == nil then
+	if connection == nil or not connection.client:is_running() then
 		return false
 	end
 	return connection.active_background_count > 0 or connection.client:provider_wake_active()
