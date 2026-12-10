@@ -26,6 +26,15 @@ local function guard(fn)
 	end
 end
 
+local function quota_key(h)
+	if h.api_key == nil and h.bedrock_api_key == nil and h.bedrock_region == nil then
+		return "default"
+	end
+	return "cred:" .. bcn.hex.encode(bcn.crypto.sha256(
+		(h.api_key or "") .. "\0" .. (h.bedrock_api_key or "") .. "\0" .. (h.bedrock_region or "")
+	))
+end
+
 local quit = bcn.quit
 bcn.quit = function()
 	if harness ~= nil then
@@ -41,7 +50,7 @@ bcn.start {
 			pcall(harness.close, harness)
 		end
 		harness = runtime_mod.new(input, options)
-		return { quota = true }
+		return { quota = true, quota_key = quota_key(harness) }
 	end),
 	start_session = guard(function(request, timeout_ms)
 		return current():start_session(request, timeout_ms)
