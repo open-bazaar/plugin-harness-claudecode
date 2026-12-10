@@ -25,7 +25,7 @@
   "background_hint": "with the Bash tool's `run_in_background` option, without a trailing `&`. Keep that background task running after this turn.",
   "prepare_script": "tests/prepare-e2e.sh",
   "verify_source_audit": true,
-  "verify_model_updated": "claudecode",
+  "verify_model_updated": true,
   "command_detail_mode": "output_only",
   "verify_mcp_detail": true
 }
