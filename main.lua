@@ -41,7 +41,10 @@ bcn.start {
 			pcall(harness.close, harness)
 		end
 		harness = runtime_mod.new(input, options)
-		return { quota = true }
+		if harness.api_key ~= nil or harness.bedrock_api_key ~= nil then
+			return { quota = false }
+		end
+		return { quota = true, quota_key = "default" }
 	end),
 	start_session = guard(function(request, timeout_ms)
 		return current():start_session(request, timeout_ms)

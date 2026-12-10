@@ -531,6 +531,9 @@ function ClaudeCodeHarness:stop_session(session, timeout_ms)
 end
 
 function ClaudeCodeHarness:read_quota(timeout_ms)
+	if self.api_key ~= nil or self.bedrock_api_key ~= nil then
+		return nil
+	end
 	local budget = values.clamp_timeout_ms(timeout_ms, self.startup_timeout_ms)
 	local args = {
 		"-p",
